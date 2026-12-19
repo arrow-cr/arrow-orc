@@ -229,6 +229,91 @@ describe Querious::Orc do
         end
       end
     end
+
+    it "encodes continuous PRESENT and Boolean DATA streams across non-8-aligned row-group boundaries (stripe_rows: 100, row_index_stride: 50)" do
+      [ORC::CompressionKind::None, ORC::CompressionKind::Zlib, ORC::CompressionKind::Snappy].each do |comp|
+        pool = C::MemoryPool.new
+        begin
+          schema = C::Schema.new([
+            C::Field.new("id", C::DataType.int64, nullable: false),
+            C::Field.new("category", C::DataType.int32, nullable: true),
+            C::Field.new("amount", C::DataType.float64, nullable: true),
+            C::Field.new("active", C::DataType.boolean, nullable: true),
+            C::Field.new("label", C::DataType.utf8_view, nullable: true),
+          ])
+
+          n = 350
+          batch = C::RecordBatch.new(schema, [
+            C::Int64Array.from_values((0...n).map(&.to_i64), pool: pool).as(C::ColumnArray),
+            C::Int32Array.from_nullable((0...n).map { |i| i % 7 == 0 ? nil : (i % 16) }, pool: pool).as(C::ColumnArray),
+            C::Float64Array.from_nullable((0...n).map { |i| i % 5 == 0 ? nil : ((i % 1000).to_f64 * 0.5 + 1.25) }, pool: pool).as(C::ColumnArray),
+            C::BooleanArray.from_nullable((0...n).map { |i| i % 11 == 0 ? nil : i.even? }, pool: pool).as(C::ColumnArray),
+            C::Utf8ViewArray.from_nullable((0...n).map { |i| i % 9 == 0 ? nil : sprintf("region_%02d_item_%05d", i % 8, i) }, pool: pool).as(C::ColumnArray),
+          ])
+
+          opts = ORC::WriterOptions.new(compression: comp, stripe_rows: 100, row_index_stride: 50)
+          orc_bytes = begin
+            ORC::OrcWriter.write_batches([batch], schema, opts, pool)
+          ensure
+            batch.release
+          end
+
+          io = IO::Memory.new(orc_bytes, writable: false)
+
+          # 1. Verify full sequential decode across every stripe and RG boundary (especially rows 49, 50, 51!)
+          full_batches = ORC::OrcReader.read_all(io, pool: pool, file_size: orc_bytes.size.to_i64)
+          begin
+            full_batches.sum(&.row_count).should eq(n)
+            row_idx = 0
+            full_batches.each do |rb|
+              rb.row_count.times do |r|
+                rb[0].as(C::Int64Array)[r].should eq(row_idx.to_i64)
+                rb[1].as(C::Int32Array)[r].should eq(row_idx % 7 == 0 ? nil : (row_idx % 16))
+                rb[2].as(C::Float64Array)[r].should eq(row_idx % 5 == 0 ? nil : ((row_idx % 1000).to_f64 * 0.5 + 1.25))
+                rb[3].as(C::BooleanArray)[r].should eq(row_idx % 11 == 0 ? nil : row_idx.even?)
+                rb[4].as(C::Utf8ViewArray)[r].should eq(row_idx % 9 == 0 ? nil : sprintf("region_%02d_item_%05d", row_idx % 8, row_idx))
+                row_idx += 1
+              end
+            end
+          ensure
+            full_batches.each(&.release)
+          end
+
+          # 2. Verify row-group pruning seeking directly into RG 1 (row 50, bit_offset = 2!)
+          # id >= 55 && id < 100 -> keeps ONLY stripe 0, prunes RG 0 (0..49), reads ONLY RG 1 (50..99)!
+          m = ORC::ReadMetrics.new
+          filters = [
+            Querious::ColumnExpr.new("id") >= 55_i64,
+            Querious::ColumnExpr.new("id") < 100_i64,
+          ] of Querious::LogicalExpr
+          pruned_batches = ORC::OrcReader.read_all(io, pool: pool, filters: filters, metrics: m, file_size: orc_bytes.size.to_i64)
+          begin
+            m.stripes_read.should eq(1)
+            m.stripes_pruned.should eq(3)
+            m.row_groups_pruned.should eq(1)
+            m.row_groups_read.should eq(1)
+            pruned_batches.size.should eq(1)
+            rb = pruned_batches[0]
+            rb.row_count.should eq(50)
+            50.times do |r|
+              row_idx = 50 + r
+              rb[0].as(C::Int64Array)[r].should eq(row_idx.to_i64)
+              rb[1].as(C::Int32Array)[r].should eq(row_idx % 7 == 0 ? nil : (row_idx % 16))
+              rb[2].as(C::Float64Array)[r].should eq(row_idx % 5 == 0 ? nil : ((row_idx % 1000).to_f64 * 0.5 + 1.25))
+              rb[3].as(C::BooleanArray)[r].should eq(row_idx % 11 == 0 ? nil : row_idx.even?)
+              rb[4].as(C::Utf8ViewArray)[r].should eq(row_idx % 9 == 0 ? nil : sprintf("region_%02d_item_%05d", row_idx % 8, row_idx))
+            end
+          ensure
+            pruned_batches.each(&.release)
+          end
+
+          pool.used_bytes.should eq(0_i64)
+          pool.live_allocations.should eq(0_i64)
+        ensure
+          pool.trim_cache
+        end
+      end
+    end
   end
 
   describe "Stripe & Row-Group pruning, projection pushdown, and SQL via OrcTableProvider" do

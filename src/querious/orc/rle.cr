@@ -1,3 +1,4 @@
+require "querious-columnar"
 require "./proto"
 
 module Querious
@@ -11,6 +12,16 @@ module Querious
       MIN_REPEAT  =   3
       MAX_REPEAT  = 130
       MAX_LITERAL = 128
+
+      # Tracks each encoded ByteRle run's raw stream offset and uncompressed byte range.
+      struct RunPos
+        getter raw_offset : Int32
+        getter out_start : Int32
+        getter out_len : Int32
+
+        def initialize(@raw_offset : Int32, @out_start : Int32, @out_len : Int32)
+        end
+      end
 
       def encode(bytes : Bytes, io : IO) : Nil
         n = bytes.size
@@ -56,6 +67,61 @@ module Querious
         end
       end
 
+      # Encodes `bytes` into `io` while returning exact `RunPos` metadata for
+      # constructing spec-compliant ORC `RowIndexEntry.positions`.
+      def encode_tracked(bytes : Bytes, io : IO::Memory) : Array(RunPos)
+        runs = [] of RunPos
+        n = bytes.size
+        return runs if n == 0
+
+        lit = Bytes.new(MAX_LITERAL)
+        lit_len = 0
+        lit_out_start = 0
+        i = 0
+
+        while i < n
+          val = bytes[i]
+          run = 1
+          while i + run < n && bytes[i + run] == val && run < MAX_REPEAT
+            run += 1
+          end
+
+          if run >= MIN_REPEAT
+            if lit_len > 0
+              runs << RunPos.new(io.size, lit_out_start, lit_len)
+              io.write_byte((-lit_len).to_i8.to_u8!)
+              io.write(lit[0, lit_len])
+              lit_len = 0
+            end
+            runs << RunPos.new(io.size, i, run)
+            io.write_byte((run - MIN_REPEAT).to_u8)
+            io.write_byte(val)
+            i += run
+          else
+            run.times do |k|
+              lit_out_start = i + k if lit_len == 0
+              lit[lit_len] = val
+              lit_len += 1
+              if lit_len == MAX_LITERAL
+                runs << RunPos.new(io.size, lit_out_start, lit_len)
+                io.write_byte((-lit_len).to_i8.to_u8!)
+                io.write(lit[0, lit_len])
+                lit_len = 0
+              end
+            end
+            i += run
+          end
+        end
+
+        if lit_len > 0
+          runs << RunPos.new(io.size, lit_out_start, lit_len)
+          io.write_byte((-lit_len).to_i8.to_u8!)
+          io.write(lit[0, lit_len])
+        end
+
+        runs
+      end
+
       def encode(bytes : Bytes) : Bytes
         io = IO::Memory.new(bytes.size + 8)
         encode(bytes, io)
@@ -65,35 +131,64 @@ module Querious
       def decode(src : Bytes, count : Int32) : Bytes
         return Bytes.empty if count == 0
         dst = Bytes.new(count)
-        pos = 0
+        decode_into(src, 0, 0, count, dst.to_unsafe)
+        dst
+      end
+
+      # Decodes `count` bytes starting from `src[start_pos...]`, discarding the first
+      # `skip_bytes` decoded bytes and writing directly into `dst`.
+      def decode_into(
+        src : Bytes,
+        start_pos : Int32,
+        skip_bytes : Int32,
+        count : Int32,
+        dst : Pointer(UInt8),
+      ) : Nil
+        return if count == 0
+        s = src.to_unsafe + start_pos
+        s_end = src.to_unsafe + src.size
+        skip = skip_bytes
         out_pos = 0
-        n = src.size
 
         while out_pos < count
-          raise FormatError.new("Unexpected EOF decoding ORC ByteRle (#{out_pos}/#{count})") if pos >= n
-          ctrl = src[pos].to_i8!
-          pos += 1
+          raise FormatError.new("Unexpected EOF decoding ORC ByteRle (#{out_pos}/#{count})") if s >= s_end
+          ctrl = s.value.to_i8!
+          s += 1
           if ctrl >= 0
             run_len = ctrl.to_i32 + MIN_REPEAT
-            raise FormatError.new("Unexpected EOF reading ByteRle repeat value") if pos >= n
-            val = src[pos]
-            pos += 1
-            take = Math.min(run_len, count - out_pos)
-            take.times do |k|
-              dst[out_pos + k] = val
+            raise FormatError.new("Unexpected EOF reading ByteRle repeat value") if s >= s_end
+            val = s.value
+            s += 1
+            if skip > 0
+              if skip >= run_len
+                skip -= run_len
+                next
+              end
+              run_len -= skip
+              skip = 0
             end
+            take = Math.min(run_len, count - out_pos)
+            Intrinsics.memset((dst + out_pos).as(Void*), val, take.to_u64, false)
             out_pos += take
           else
             lit_len = -ctrl.to_i32
-            raise FormatError.new("Unexpected EOF reading ByteRle literals (#{lit_len})") if pos + lit_len > n
+            raise FormatError.new("Unexpected EOF reading ByteRle literals (#{lit_len})") if s + lit_len > s_end
+            src_ptr = s
+            s += lit_len
+            if skip > 0
+              if skip >= lit_len
+                skip -= lit_len
+                next
+              end
+              src_ptr += skip
+              lit_len -= skip
+              skip = 0
+            end
             take = Math.min(lit_len, count - out_pos)
-            src[pos, take].copy_to(dst[out_pos, take])
-            pos += lit_len
+            Intrinsics.memcpy((dst + out_pos).as(Void*), src_ptr.as(Void*), take.to_u64, false)
             out_pos += take
           end
         end
-
-        dst
       end
     end
 
@@ -102,6 +197,16 @@ module Querious
     # then encodes the packed bytes using `ByteRle`.
     module BooleanRle
       extend self
+
+      # Lookup table reversing bit order within a byte (ORC MSB-first <-> Arrow LSB-first).
+      BIT_REVERSE_TABLE = StaticArray(UInt8, 256).new do |i|
+        b = i.to_u8
+        r = 0_u8
+        8.times do |bit|
+          r |= (1_u8 << (7 - bit)) if ((b >> bit) & 1_u8) != 0_u8
+        end
+        r
+      end
 
       def encode(bools : Enumerable(Bool), count : Int32, io : IO) : Nil
         return if count == 0
@@ -142,6 +247,105 @@ module Querious
       def decode_packed_bytes(src : Bytes, count : Int32) : Bytes
         return Bytes.empty if count == 0
         ByteRle.decode(src, (count + 7) // 8)
+      end
+
+      # Decodes `count` bits starting at `(start_pos, rle_skip, bit_skip)` into a
+      # bit-aligned MSB-first `Bytes` slice of `ceil(count / 8)` bytes.
+      def decode_packed_bytes_at(
+        src : Bytes,
+        start_pos : Int32,
+        rle_skip : Int32,
+        bit_skip : Int32,
+        count : Int32,
+      ) : Bytes
+        return Bytes.empty if count == 0
+        out_bytes = (count + 7) >> 3
+        if bit_skip == 0
+          dst = Bytes.new(out_bytes)
+          ByteRle.decode_into(src, start_pos, rle_skip, out_bytes, dst.to_unsafe)
+          return dst
+        end
+
+        raw_bytes = (bit_skip + count + 7) >> 3
+        tmp = Bytes.new(raw_bytes)
+        ByteRle.decode_into(src, start_pos, rle_skip, raw_bytes, tmp.to_unsafe)
+        dst = Bytes.new(out_bytes)
+        tp = tmp.to_unsafe
+        dp = dst.to_unsafe
+        rshift = 8 - bit_skip
+        i = 0
+        while i < out_bytes
+          hi = tp[i] << bit_skip
+          lo = (i + 1 < raw_bytes) ? (tp[i + 1] >> rshift) : 0_u8
+          dp[i] = hi | lo
+          i += 1
+        end
+        dst
+      end
+
+      # Decodes `count` bits from an ORC `BooleanRle` stream directly into an Arrow
+      # LSB-first `Columnar::ValidityBitmap` allocated from `pool`, returning
+      # `{bitmap, valid_count}` using a 256-entry bit-reversal LUT and hardware popcount.
+      def decode_to_validity_bitmap(
+        src : Bytes,
+        start_pos : Int32,
+        rle_skip : Int32,
+        bit_skip : Int32,
+        count : Int32,
+        pool : Columnar::MemoryPool,
+      ) : {Columnar::ValidityBitmap, Int32}
+        words = Columnar::ValidityBitmap.words_for_bits(count)
+        buf = Columnar::AlignedBuffer.allocate(words.to_i64 * 8_i64, pool: pool, zero: true)
+        begin
+          if count == 0
+            return {Columnar::ValidityBitmap.new(buf, 0, 0, 0), 0}
+          end
+
+          num_bytes = (count + 7) >> 3
+          ptr = buf.data_ptr
+          rev = BIT_REVERSE_TABLE.to_unsafe
+
+          if bit_skip == 0
+            ByteRle.decode_into(src, start_pos, rle_skip, num_bytes, ptr)
+            i = 0
+            while i < num_bytes
+              ptr[i] = rev[ptr[i]]
+              i += 1
+            end
+          else
+            raw_bytes = (bit_skip + count + 7) >> 3
+            tmp = Bytes.new(raw_bytes)
+            ByteRle.decode_into(src, start_pos, rle_skip, raw_bytes, tmp.to_unsafe)
+            tp = tmp.to_unsafe
+            rshift = 8 - bit_skip
+            i = 0
+            while i < num_bytes
+              hi = tp[i] << bit_skip
+              lo = (i + 1 < raw_bytes) ? (tp[i + 1] >> rshift) : 0_u8
+              ptr[i] = rev[hi | lo]
+              i += 1
+            end
+          end
+
+          # Mask trailing unused bits in the last byte so popcount is exact
+          rem = count & 7
+          if rem != 0
+            ptr[num_bytes - 1] &= ((1_u8 << rem) - 1_u8)
+          end
+
+          wptr = buf.as_ptr(UInt64)
+          valid_count = 0
+          w = 0
+          while w < words
+            valid_count += wptr[w].popcount.to_i32
+            w += 1
+          end
+
+          {Columnar::ValidityBitmap.new(buf, 0, count, count - valid_count), valid_count}
+        rescue ex
+          buf.release
+          raise ex
+        end
       end
     end
 
@@ -184,11 +388,29 @@ module Querious
       end
 
       def decode(src : Bytes, count : Int32, signed : Bool) : Array(Int64)
-        result = Array(Int64).new(count)
-        pos = 0
-        n = src.size
+        return [] of Int64 if count == 0
+        buf = Slice(Int64).new(count)
+        decode_into(src, 0, 0, count, signed, buf.to_unsafe)
+        Array(Int64).new(count) { |i| buf.to_unsafe[i] }
+      end
 
-        while result.size < count
+      # Decodes `count` integers from `src[start_pos...]`, discarding `skip` leading values
+      # and writing directly into `dst : Pointer(T)`.
+      def decode_into(
+        src : Bytes,
+        start_pos : Int32,
+        skip : Int32,
+        count : Int32,
+        signed : Bool,
+        dst : Pointer(T),
+      ) : Nil forall T
+        return if count == 0
+        pos = start_pos
+        n = src.size
+        rem_skip = skip
+        out_idx = 0
+
+        while out_idx < count
           raise FormatError.new("Unexpected EOF decoding ORC IntegerRleV1") if pos >= n
           ctrl = src[pos].to_i8!
           pos += 1
@@ -198,20 +420,48 @@ module Querious
             delta = src[pos].to_i8!.to_i64
             pos += 1
             base, pos = read_int(src, pos, signed)
-            take = Math.min(run_len, count - result.size)
-            take.times do |k|
-              result << (base &+ delta &* k.to_i64)
+            start_k = 0
+            if rem_skip > 0
+              if rem_skip >= run_len
+                rem_skip -= run_len
+                next
+              end
+              start_k = rem_skip
+              rem_skip = 0
             end
+            take = Math.min(run_len - start_k, count - out_idx)
+            k = 0
+            while k < take
+              v = base &+ delta &* (start_k + k).to_i64
+              {% if T == Int16 %}
+                dst[out_idx + k] = v.to_i16!
+              {% elsif T == Int32 %}
+                dst[out_idx + k] = v.to_i32!
+              {% else %}
+                dst[out_idx + k] = v
+              {% end %}
+              k += 1
+            end
+            out_idx += take
           else
             lit_len = -ctrl.to_i32
             lit_len.times do
               v, pos = read_int(src, pos, signed)
-              result << v if result.size < count
+              if rem_skip > 0
+                rem_skip -= 1
+              elsif out_idx < count
+                {% if T == Int16 %}
+                  dst[out_idx] = v.to_i16!
+                {% elsif T == Int32 %}
+                  dst[out_idx] = v.to_i32!
+                {% else %}
+                  dst[out_idx] = v
+                {% end %}
+                out_idx += 1
+              end
             end
           end
         end
-
-        result
       end
 
       private def flush_literals(lits : Array(Int64), signed : Bool, io : IO) : Nil
@@ -609,124 +859,509 @@ module Querious
         true
       end
 
-      # --- Decoder (all 4 sub-encodings) ---
+      # --- Fast Pointer-Based Decoders (all 4 sub-encodings) ---
 
       def decode(src : Bytes, count : Int32, signed : Bool) : Array(Int64)
-        result = Array(Int64).new(count)
-        pos = 0
-        n = src.size
+        return [] of Int64 if count == 0
+        buf = Slice(Int64).new(count)
+        decode_into(src, 0, 0, count, signed, buf.to_unsafe)
+        Array(Int64).new(count) { |i| buf.to_unsafe[i] }
+      end
 
-        while result.size < count
-          raise FormatError.new("Unexpected EOF decoding ORC RLEv2 (#{result.size}/#{count})") if pos >= n
-          b0 = src[pos]
-          pos += 1
-          enc = SubEncoding.from_value((b0 >> 6) & 0x03_u8)
+      # Decodes `count` integers from `src[start_pos...]`, discarding `skip` leading values
+      # and writing directly into `dst : Pointer(T)` (`Int16`, `Int32`, or `Int64`).
+      def decode_into(
+        src : Bytes,
+        start_pos : Int32,
+        skip : Int32,
+        count : Int32,
+        signed : Bool,
+        dst : Pointer(T),
+      ) : Nil forall T
+        return if count == 0
+        if skip == 0
+          decode_into_noskip(src.to_unsafe + start_pos, src.to_unsafe + src.size, count, signed, dst)
+        else
+          total = skip + count
+          tmp = Slice(T).new(total)
+          decode_into_noskip(src.to_unsafe + start_pos, src.to_unsafe + src.size, total, signed, tmp.to_unsafe)
+          Intrinsics.memcpy(dst.as(Void*), (tmp.to_unsafe + skip).as(Void*), (count * sizeof(T)).to_u64, false)
+        end
+      end
 
-          case enc
-          when .short_repeat?
-            width = ((b0 >> 3) & 0x07_u8).to_i32 + 1
-            repeat_cnt = (b0 & 0x07_u8).to_i32 + 3
-            raise FormatError.new("Truncated RLEv2 SHORT_REPEAT") if pos + width > n
-            u = 0_u64
-            width.times do
-              u = (u << 8) | src[pos].to_u64
-              pos += 1
-            end
-            val = signed ? zigzag_decode(u) : u.to_i64!
-            take = Math.min(repeat_cnt, count - result.size)
-            take.times { result << val }
-          when .direct?
-            raise FormatError.new("Truncated RLEv2 DIRECT header") if pos >= n
-            b1 = src[pos]
-            pos += 1
+      private def decode_into_noskip(
+        s : Pointer(UInt8),
+        s_end : Pointer(UInt8),
+        count : Int32,
+        signed : Bool,
+        dst : Pointer(T),
+      ) : Nil forall T
+        out_idx = 0
+        fb_tbl = FB_TO_BW.to_unsafe
+
+        while out_idx < count
+          raise FormatError.new("Unexpected EOF decoding ORC RLEv2 (#{out_idx}/#{count})") if s >= s_end
+          b0 = s.value
+          s += 1
+          enc_code = (b0 >> 6) & 0x03_u8
+          rem = count - out_idx
+
+          if enc_code == 1_u8
+            # DIRECT (most common for categorical / random ints / dictionary indices)
+            raise FormatError.new("Truncated RLEv2 DIRECT header") if s >= s_end
+            b1 = s.value
+            s += 1
             fb = ((b0 >> 1) & 0x1F_u8).to_i32
-            bw = FB_TO_BW[fb]
+            bw = fb_tbl[fb]
             run_len = (((b0 & 0x01_u8).to_i32 << 8) | b1.to_i32) + 1
-            pos = unpack_bits(src, pos, bw, run_len) do |u|
-              if result.size < count
-                result << (signed ? zigzag_decode(u) : u.to_i64!)
+            take = Math.min(run_len, rem)
+            s = unpack_direct_into(s, s_end, bw, run_len, take, signed, dst + out_idx)
+            out_idx += take
+          elsif enc_code == 3_u8
+            # DELTA (most common for monotonic IDs, timestamps, constant lengths)
+            raise FormatError.new("Truncated RLEv2 DELTA header") if s >= s_end
+            b1 = s.value
+            s += 1
+            fb = ((b0 >> 1) & 0x1F_u8).to_i32
+            bw = fb == 0 ? 0 : fb_tbl[fb]
+            run_len = (((b0 & 0x01_u8).to_i32 << 8) | b1.to_i32) + 1
+
+            base_u, s = read_uvarint_ptr(s, s_end)
+            base = signed ? zigzag_decode(base_u) : base_u.to_i64!
+            db_u, s = read_uvarint_ptr(s, s_end)
+            delta_base = zigzag_decode(db_u)
+
+            if bw == 0
+              take = Math.min(run_len, rem)
+              out_p = dst + out_idx
+              if delta_base == 0_i64
+                cv = cast_int(base, T)
+                k = 0
+                while k < take
+                  out_p[k] = cv
+                  k += 1
+                end
+              else
+                v = base
+                k = 0
+                while k < take
+                  out_p[k] = cast_int(v, T)
+                  v = v &+ delta_base
+                  k += 1
+                end
+              end
+              out_idx += take
+            else
+              dst[out_idx] = cast_int(base, T)
+              out_idx += 1
+              cur = base &+ delta_base
+              if run_len >= 2 && out_idx < count
+                dst[out_idx] = cast_int(cur, T)
+                out_idx += 1
+              end
+              if run_len > 2
+                delta_cnt = run_len - 2
+                take_d = Math.min(delta_cnt, count - out_idx)
+                neg_dir = delta_base < 0_i64
+                s = unpack_delta_into(s, s_end, bw, delta_cnt, take_d, cur, neg_dir, dst + out_idx)
+                out_idx += take_d
               end
             end
-          when .patched_base?
-            raise FormatError.new("Truncated RLEv2 PATCHED_BASE header") if pos + 3 > n
-            b1 = src[pos]
-            b2 = src[pos + 1]
-            b3 = src[pos + 2]
-            pos += 3
+          elsif enc_code == 0_u8
+            # SHORT_REPEAT
+            width = ((b0 >> 3) & 0x07_u8).to_i32 + 1
+            repeat_cnt = (b0 & 0x07_u8).to_i32 + 3
+            raise FormatError.new("Truncated RLEv2 SHORT_REPEAT") if s + width > s_end
+            u = 0_u64
+            k = 0
+            while k < width
+              u = (u << 8) | s[k].to_u64
+              k += 1
+            end
+            s += width
+            val = cast_int(signed ? zigzag_decode(u) : u.to_i64!, T)
+            take = Math.min(repeat_cnt, rem)
+            out_p = dst + out_idx
+            k = 0
+            while k < take
+              out_p[k] = val
+              k += 1
+            end
+            out_idx += take
+          else
+            # PATCHED_BASE
+            raise FormatError.new("Truncated RLEv2 PATCHED_BASE header") if s + 3 > s_end
+            b1 = s[0]
+            b2 = s[1]
+            b3 = s[2]
+            s += 3
 
             fb = ((b0 >> 1) & 0x1F_u8).to_i32
-            bw = FB_TO_BW[fb]
+            bw = fb_tbl[fb]
             run_len = (((b0 & 0x01_u8).to_i32 << 8) | b1.to_i32) + 1
             base_bw = ((b2 >> 5) & 0x07_u8).to_i32 + 1
             pw_fb = (b2 & 0x1F_u8).to_i32
-            pw = FB_TO_BW[pw_fb]
+            pw = fb_tbl[pw_fb]
             pgw = ((b3 >> 5) & 0x07_u8).to_i32 + 1
             pll = (b3 & 0x1F_u8).to_i32
 
-            raise FormatError.new("Truncated RLEv2 PATCHED_BASE base") if pos + base_bw > n
-            first = src[pos]
+            raise FormatError.new("Truncated RLEv2 PATCHED_BASE base") if s + base_bw > s_end
+            first = s[0]
             is_neg = (first & 0x80_u8) != 0_u8
             base_u = (first & 0x7F_u8).to_u64
-            (1...base_bw).each do |k|
-              base_u = (base_u << 8) | src[pos + k].to_u64
+            k = 1
+            while k < base_bw
+              base_u = (base_u << 8) | s[k].to_u64
+              k += 1
             end
-            pos += base_bw
+            s += base_bw
             base = is_neg ? -(base_u.to_i64) : base_u.to_i64
 
-            unpacked = Array(UInt64).new(run_len)
-            pos = unpack_bits(src, pos, bw, run_len) { |u| unpacked << u }
+            unpacked = StaticArray(UInt64, 512).new(0_u64)
+            s = unpack_u64_into(s, s_end, bw, run_len, unpacked.to_unsafe)
 
             if pll > 0
+              patches = StaticArray(UInt64, 32).new(0_u64)
+              s = unpack_u64_into(s, s_end, pgw + pw, pll, patches.to_unsafe)
               patch_idx = 0
               patch_mask = pw >= 64 ? UInt64::MAX : ((1_u64 << pw) - 1_u64)
-              pos = unpack_bits(src, pos, pgw + pw, pll) do |entry|
+              k = 0
+              while k < pll
+                entry = patches.to_unsafe[k]
                 gap = (entry >> pw).to_i32
                 pval = entry & patch_mask
                 patch_idx += gap
                 if patch_idx < run_len
-                  unpacked[patch_idx] |= (pval << bw)
+                  unpacked.to_unsafe[patch_idx] |= (pval << bw)
                 end
+                k += 1
               end
             end
 
-            take = Math.min(run_len, count - result.size)
-            take.times do |k|
-              result << (base &+ unpacked[k].to_i64!)
+            take = Math.min(run_len, rem)
+            out_p = dst + out_idx
+            up = unpacked.to_unsafe
+            k = 0
+            while k < take
+              out_p[k] = cast_int(base &+ up[k].to_i64!, T)
+              k += 1
             end
-          when .delta?
-            raise FormatError.new("Truncated RLEv2 DELTA header") if pos >= n
-            b1 = src[pos]
-            pos += 1
-            fb = ((b0 >> 1) & 0x1F_u8).to_i32
-            bw = fb == 0 ? 0 : FB_TO_BW[fb]
-            run_len = (((b0 & 0x01_u8).to_i32 << 8) | b1.to_i32) + 1
+            out_idx += take
+          end
+        end
+      end
 
-            base_u, pos = read_uvarint(src, pos)
-            base = signed ? zigzag_decode(base_u) : base_u.to_i64!
-            db_u, pos = read_uvarint(src, pos)
-            delta_base = zigzag_decode(db_u)
+      @[AlwaysInline]
+      private def cast_int(v : Int64, type : T.class) : T forall T
+        {% if T == Int16 %}
+          v.to_i16!
+        {% elsif T == Int32 %}
+          v.to_i32!
+        {% else %}
+          v
+        {% end %}
+      end
 
-            if bw == 0
-              take = Math.min(run_len, count - result.size)
-              take.times do |k|
-                result << (base &+ delta_base &* k.to_i64)
+      @[AlwaysInline]
+      private def unpack_direct_into(
+        s : Pointer(UInt8),
+        s_end : Pointer(UInt8),
+        bw : Int32,
+        run_len : Int32,
+        take : Int32,
+        signed : Bool,
+        dst : Pointer(T),
+      ) : Pointer(UInt8) forall T
+        total_bytes = ((run_len.to_i64 * bw.to_i64 + 7_i64) >> 3).to_i32
+        raise FormatError.new("Truncated RLEv2 bit-packed payload (need #{total_bytes} bytes)") if s + total_bytes > s_end
+        s_next = s + total_bytes
+
+        case bw
+        when 4
+          pairs = take >> 1
+          if signed
+            k = 0
+            oi = 0
+            while k < pairs
+              b = s[k]
+              u0 = (b >> 4).to_u64
+              u1 = (b & 0x0F_u8).to_u64
+              dst[oi] = cast_int(zigzag_decode(u0), T)
+              dst[oi + 1] = cast_int(zigzag_decode(u1), T)
+              k += 1
+              oi += 2
+            end
+            if (take & 1) != 0
+              u0 = (s[pairs] >> 4).to_u64
+              dst[oi] = cast_int(zigzag_decode(u0), T)
+            end
+          else
+            k = 0
+            oi = 0
+            while k < pairs
+              b = s[k]
+              dst[oi] = cast_int((b >> 4).to_i64, T)
+              dst[oi + 1] = cast_int((b & 0x0F_u8).to_i64, T)
+              k += 1
+              oi += 2
+            end
+            if (take & 1) != 0
+              dst[oi] = cast_int((s[pairs] >> 4).to_i64, T)
+            end
+          end
+        when 8
+          if signed
+            k = 0
+            while k < take
+              dst[k] = cast_int(zigzag_decode(s[k].to_u64), T)
+              k += 1
+            end
+          else
+            k = 0
+            while k < take
+              dst[k] = cast_int(s[k].to_i64, T)
+              k += 1
+            end
+          end
+        when 16
+          if signed
+            k = 0
+            p = s
+            while k < take
+              u = (p[0].to_u64 << 8) | p[1].to_u64
+              dst[k] = cast_int(zigzag_decode(u), T)
+              p += 2
+              k += 1
+            end
+          else
+            k = 0
+            p = s
+            while k < take
+              u = (p[0].to_u64 << 8) | p[1].to_u64
+              dst[k] = cast_int(u.to_i64!, T)
+              p += 2
+              k += 1
+            end
+          end
+        when 32
+          if signed
+            k = 0
+            p = s
+            while k < take
+              u = (p[0].to_u64 << 24) | (p[1].to_u64 << 16) | (p[2].to_u64 << 8) | p[3].to_u64
+              dst[k] = cast_int(zigzag_decode(u), T)
+              p += 4
+              k += 1
+            end
+          else
+            k = 0
+            p = s
+            while k < take
+              u = (p[0].to_u64 << 24) | (p[1].to_u64 << 16) | (p[2].to_u64 << 8) | p[3].to_u64
+              dst[k] = cast_int(u.to_i64!, T)
+              p += 4
+              k += 1
+            end
+          end
+        when 64
+          k = 0
+          p = s
+          while k < take
+            u = (p[0].to_u64 << 56) | (p[1].to_u64 << 48) | (p[2].to_u64 << 40) | (p[3].to_u64 << 32) |
+                (p[4].to_u64 << 24) | (p[5].to_u64 << 16) | (p[6].to_u64 << 8) | p[7].to_u64
+            dst[k] = cast_int(signed ? zigzag_decode(u) : u.to_i64!, T)
+            p += 8
+            k += 1
+          end
+        else
+          # General bit-width (1..56): 64-bit MSB bit accumulator
+          mask = (1_u64 << bw) - 1_u64
+          acc = 0_u64
+          bits = 0
+          p = s
+          if signed
+            k = 0
+            while k < take
+              while bits < bw
+                acc = (acc << 8) | p.value.to_u64
+                p += 1
+                bits += 8
               end
-            else
-              result << base if result.size < count
-              cur = base &+ delta_base
-              result << cur if run_len >= 2 && result.size < count
-              if run_len > 2
-                neg_dir = delta_base < 0
-                pos = unpack_bits(src, pos, bw, run_len - 2) do |d|
-                  cur = neg_dir ? (cur &- d.to_i64!) : (cur &+ d.to_i64!)
-                  result << cur if result.size < count
-                end
+              bits -= bw
+              u = (acc >> bits) & mask
+              dst[k] = cast_int(zigzag_decode(u), T)
+              k += 1
+            end
+          else
+            k = 0
+            while k < take
+              while bits < bw
+                acc = (acc << 8) | p.value.to_u64
+                p += 1
+                bits += 8
               end
+              bits -= bw
+              u = (acc >> bits) & mask
+              dst[k] = cast_int(u.to_i64!, T)
+              k += 1
             end
           end
         end
 
-        result
+        s_next
+      end
+
+      @[AlwaysInline]
+      private def unpack_delta_into(
+        s : Pointer(UInt8),
+        s_end : Pointer(UInt8),
+        bw : Int32,
+        delta_cnt : Int32,
+        take : Int32,
+        cur : Int64,
+        neg_dir : Bool,
+        dst : Pointer(T),
+      ) : Pointer(UInt8) forall T
+        total_bytes = ((delta_cnt.to_i64 * bw.to_i64 + 7_i64) >> 3).to_i32
+        raise FormatError.new("Truncated RLEv2 DELTA bit-packed payload (need #{total_bytes} bytes)") if s + total_bytes > s_end
+        s_next = s + total_bytes
+        c = cur
+
+        if bw == 64
+          p = s
+          k = 0
+          while k < take
+            d = (p[0].to_u64 << 56) | (p[1].to_u64 << 48) | (p[2].to_u64 << 40) | (p[3].to_u64 << 32) |
+                (p[4].to_u64 << 24) | (p[5].to_u64 << 16) | (p[6].to_u64 << 8) | p[7].to_u64
+            c = neg_dir ? (c &- d.to_i64!) : (c &+ d.to_i64!)
+            dst[k] = cast_int(c, T)
+            p += 8
+            k += 1
+          end
+          return s_next
+        end
+
+        mask = (1_u64 << bw) - 1_u64
+        acc = 0_u64
+        bits = 0
+        p = s
+        if neg_dir
+          k = 0
+          while k < take
+            while bits < bw
+              acc = (acc << 8) | p.value.to_u64
+              p += 1
+              bits += 8
+            end
+            bits -= bw
+            d = (acc >> bits) & mask
+            c = c &- d.to_i64!
+            dst[k] = cast_int(c, T)
+            k += 1
+          end
+        else
+          k = 0
+          while k < take
+            while bits < bw
+              acc = (acc << 8) | p.value.to_u64
+              p += 1
+              bits += 8
+            end
+            bits -= bw
+            d = (acc >> bits) & mask
+            c = c &+ d.to_i64!
+            dst[k] = cast_int(c, T)
+            k += 1
+          end
+        end
+
+        s_next
+      end
+
+      @[AlwaysInline]
+      private def unpack_u64_into(
+        s : Pointer(UInt8),
+        s_end : Pointer(UInt8),
+        bw : Int32,
+        count : Int32,
+        dst : Pointer(UInt64),
+      ) : Pointer(UInt8)
+        return s if count == 0
+        total_bytes = ((count.to_i64 * bw.to_i64 + 7_i64) >> 3).to_i32
+        raise FormatError.new("Truncated RLEv2 bit-packed payload (need #{total_bytes} bytes)") if s + total_bytes > s_end
+        s_next = s + total_bytes
+
+        if bw == 64
+          p = s
+          k = 0
+          while k < count
+            dst[k] = (p[0].to_u64 << 56) | (p[1].to_u64 << 48) | (p[2].to_u64 << 40) | (p[3].to_u64 << 32) |
+                     (p[4].to_u64 << 24) | (p[5].to_u64 << 16) | (p[6].to_u64 << 8) | p[7].to_u64
+            p += 8
+            k += 1
+          end
+          return s_next
+        end
+
+        if bw <= 56
+          mask = (1_u64 << bw) - 1_u64
+          acc = 0_u64
+          bits = 0
+          p = s
+          k = 0
+          while k < count
+            while bits < bw
+              acc = (acc << 8) | p.value.to_u64
+              p += 1
+              bits += 8
+            end
+            bits -= bw
+            dst[k] = (acc >> bits) & mask
+            k += 1
+          end
+        else
+          # Rare case: PATCHED_BASE patch width `pgw + pw` in 57..63 bits
+          p = s
+          acc = 0_u64
+          bits_in_acc = 0
+          k = 0
+          while k < count
+            val = 0_u64
+            need = bw
+            while need > 0
+              if bits_in_acc == 0
+                acc = p.value.to_u64
+                p += 1
+                bits_in_acc = 8
+              end
+              take = Math.min(need, bits_in_acc)
+              bits_in_acc -= take
+              chunk = (acc >> bits_in_acc) & ((1_u64 << take) - 1_u64)
+              val = (val << take) | chunk
+              need -= take
+            end
+            dst[k] = val
+            k += 1
+          end
+        end
+
+        s_next
+      end
+
+      @[AlwaysInline]
+      private def read_uvarint_ptr(s : Pointer(UInt8), s_end : Pointer(UInt8)) : {UInt64, Pointer(UInt8)}
+        u = 0_u64
+        shift = 0
+        p = s
+        loop do
+          raise FormatError.new("Unexpected EOF reading RLEv2 varint") if p >= s_end
+          b = p.value
+          p += 1
+          u |= ((b & 0x7F_u8).to_u64 << shift)
+          return {u, p} if (b & 0x80_u8) == 0_u8
+          shift += 7
+          raise FormatError.new("RLEv2 varint overflow") if shift >= 64
+        end
       end
 
       private def check_no_signed_overflow?(a : Int64, b : Int64, diff : Int64) : Bool
@@ -752,21 +1387,6 @@ module Querious
           end
         end
         true
-      end
-
-      private def read_uvarint(src : Bytes, pos : Int32) : {UInt64, Int32}
-        u = 0_u64
-        shift = 0
-        i = pos
-        loop do
-          raise FormatError.new("Unexpected EOF reading RLEv2 varint") if i >= src.size
-          b = src[i]
-          i += 1
-          u |= ((b & 0x7F_u8).to_u64 << shift)
-          return {u, i} if (b & 0x80_u8) == 0_u8
-          shift += 7
-          raise FormatError.new("RLEv2 varint overflow") if shift >= 64
-        end
       end
 
       private def pack_bits(io : IO, bw : Int32, count : Int32, & : Int32 -> UInt64) : Nil
@@ -804,48 +1424,6 @@ module Querious
         if bits_in_acc > 0
           io.write_byte(((acc << (8 - bits_in_acc)) & 0xFF_u64).to_u8)
         end
-      end
-
-      private def unpack_bits(src : Bytes, pos : Int32, bw : Int32, count : Int32, & : UInt64 ->) : Int32
-        return pos if count == 0
-        total_bytes = (count.to_i64 * bw.to_i64 + 7_i64) // 8_i64
-        raise FormatError.new("Truncated RLEv2 bit-packed payload (need #{total_bytes} bytes)") if pos + total_bytes > src.size
-
-        if bw == 64
-          p = pos
-          count.times do
-            v = 0_u64
-            8.times do
-              v = (v << 8) | src[p].to_u64
-              p += 1
-            end
-            yield v
-          end
-          return p
-        end
-
-        p = pos
-        acc = 0_u64
-        bits_in_acc = 0
-        count.times do
-          val = 0_u64
-          need = bw
-          while need > 0
-            if bits_in_acc == 0
-              acc = src[p].to_u64
-              p += 1
-              bits_in_acc = 8
-            end
-            take = Math.min(need, bits_in_acc)
-            bits_in_acc -= take
-            chunk = (acc >> bits_in_acc) & ((1_u64 << take) - 1_u64)
-            val = (val << take) | chunk
-            need -= take
-          end
-          yield val
-        end
-
-        pos + total_bytes.to_i32
       end
     end
 

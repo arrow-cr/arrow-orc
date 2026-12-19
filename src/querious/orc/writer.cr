@@ -363,7 +363,15 @@ module Querious
         comp = @options.compression
         bsize = @options.compression_block_size
 
-        present_io = has_any_null ? IO::Memory.new : nil
+        present_bytes : Bytes? = nil
+        present_positions : Array(Array(UInt64))? = nil
+        if has_any_null
+          rg_row_starts = Array(Int32).new(num_rgs) { |rg| rg * stride }
+          pb, ppos = encode_continuous_boolean_stream(n_rows, rg_row_starts, comp, bsize) { |i| col.valid?(i) }
+          present_bytes = pb
+          present_positions = ppos
+        end
+
         stripe_stat = ColumnStatistics.new
         ri_entries = Array(RowIndexEntry).new(num_rgs)
         out_streams = [] of {StreamInfo, Bytes}
@@ -371,19 +379,14 @@ module Querious
         case dt.kind
         when .boolean?
           arr = col.as(Columnar::BooleanArray)
-          data_io = IO::Memory.new
+          all_bools = Array(Bool).new(n_rows - col.null_count)
+          rg_bool_starts = Array(Int32).new(num_rgs)
+          rg_stats = Array(ColumnStatistics).new(num_rgs)
+
           num_rgs.times do |rg|
             rg_start = rg * stride
             rg_len = Math.min(stride, n_rows - rg_start)
-            positions = [] of UInt64
-
-            if pio = present_io
-              positions << pio.size.to_u64
-              encode_present_rg(col, rg_start, rg_len, pio, comp, bsize)
-            end
-
-            positions << data_io.size.to_u64
-            raw_bools = [] of Bool
+            rg_bool_starts << all_bools.size
             true_c = 0_u64
             non_null_c = 0_u64
             rg_has_null = false
@@ -393,29 +396,33 @@ module Querious
                 rg_has_null = true
               else
                 v = arr.raw_value(idx)
-                raw_bools << v
+                all_bools << v
                 non_null_c += 1_u64
                 true_c += 1_u64 if v
               end
             end
-            raw_io = IO::Memory.new
-            BooleanRle.encode(raw_bools, raw_bools.size, raw_io)
-            CompressionChunkCodec.write_compressed_chunks(data_io, raw_io.to_slice, comp, bsize)
-
             rg_stat = ColumnStatistics.new(
               number_of_values: non_null_c,
               bucket_statistics: BucketStatistics.new([true_c]),
               has_null: rg_has_null,
             )
             stripe_stat.merge!(rg_stat)
-            ri_entries << RowIndexEntry.new(positions, rg_stat)
+            rg_stats << rg_stat
           end
 
-          if pio = present_io
-            pb = pio.to_slice
+          db, data_positions = encode_continuous_boolean_stream(all_bools.size, rg_bool_starts, comp, bsize) { |i| all_bools[i] }
+          num_rgs.times do |rg|
+            positions = [] of UInt64
+            if ppos = present_positions
+              positions.concat(ppos[rg])
+            end
+            positions.concat(data_positions[rg])
+            ri_entries << RowIndexEntry.new(positions, rg_stats[rg])
+          end
+
+          if pb = present_bytes
             out_streams << {StreamInfo.new(StreamKind::Present, col_id, pb.size.to_u64), pb}
           end
-          db = data_io.to_slice
           out_streams << {StreamInfo.new(StreamKind::Data, col_id, db.size.to_u64), db}
           {ColumnEncoding.new(ColumnEncodingKind::Direct), stripe_stat, RowIndex.new(ri_entries), out_streams}
         when .int8?
@@ -425,11 +432,10 @@ module Querious
             rg_start = rg * stride
             rg_len = Math.min(stride, n_rows - rg_start)
             positions = [] of UInt64
-            if pio = present_io
-              positions << pio.size.to_u64
-              encode_present_rg(col, rg_start, rg_len, pio, comp, bsize)
+            if ppos = present_positions
+              positions.concat(ppos[rg])
             end
-            positions << data_io.size.to_u64
+            record_stream_pos(positions, comp, data_io.size.to_u64, is_rle: true)
             vals = IO::Memory.new(rg_len)
             min_v : Int64? = nil
             max_v : Int64? = nil
@@ -461,8 +467,7 @@ module Querious
             stripe_stat.merge!(rg_stat)
             ri_entries << RowIndexEntry.new(positions, rg_stat)
           end
-          if pio = present_io
-            pb = pio.to_slice
+          if pb = present_bytes
             out_streams << {StreamInfo.new(StreamKind::Present, col_id, pb.size.to_u64), pb}
           end
           db = data_io.to_slice
@@ -474,11 +479,10 @@ module Querious
             rg_start = rg * stride
             rg_len = Math.min(stride, n_rows - rg_start)
             positions = [] of UInt64
-            if pio = present_io
-              positions << pio.size.to_u64
-              encode_present_rg(col, rg_start, rg_len, pio, comp, bsize)
+            if ppos = present_positions
+              positions.concat(ppos[rg])
             end
-            positions << data_io.size.to_u64
+            record_stream_pos(positions, comp, data_io.size.to_u64, is_rle: true)
             vals = Array(Int64).new(rg_len)
             min_v : Int64? = nil
             max_v : Int64? = nil
@@ -516,8 +520,7 @@ module Querious
             stripe_stat.merge!(rg_stat)
             ri_entries << RowIndexEntry.new(positions, rg_stat)
           end
-          if pio = present_io
-            pb = pio.to_slice
+          if pb = present_bytes
             out_streams << {StreamInfo.new(StreamKind::Present, col_id, pb.size.to_u64), pb}
           end
           db = data_io.to_slice
@@ -530,11 +533,10 @@ module Querious
             rg_start = rg * stride
             rg_len = Math.min(stride, n_rows - rg_start)
             positions = [] of UInt64
-            if pio = present_io
-              positions << pio.size.to_u64
-              encode_present_rg(col, rg_start, rg_len, pio, comp, bsize)
+            if ppos = present_positions
+              positions.concat(ppos[rg])
             end
-            positions << data_io.size.to_u64
+            record_stream_pos(positions, comp, data_io.size.to_u64, is_rle: false)
             raw_io = IO::Memory.new(rg_len * 4)
             min_v : Float64? = nil
             max_v : Float64? = nil
@@ -566,8 +568,7 @@ module Querious
             stripe_stat.merge!(rg_stat)
             ri_entries << RowIndexEntry.new(positions, rg_stat)
           end
-          if pio = present_io
-            pb = pio.to_slice
+          if pb = present_bytes
             out_streams << {StreamInfo.new(StreamKind::Present, col_id, pb.size.to_u64), pb}
           end
           db = data_io.to_slice
@@ -580,11 +581,10 @@ module Querious
             rg_start = rg * stride
             rg_len = Math.min(stride, n_rows - rg_start)
             positions = [] of UInt64
-            if pio = present_io
-              positions << pio.size.to_u64
-              encode_present_rg(col, rg_start, rg_len, pio, comp, bsize)
+            if ppos = present_positions
+              positions.concat(ppos[rg])
             end
-            positions << data_io.size.to_u64
+            record_stream_pos(positions, comp, data_io.size.to_u64, is_rle: false)
             raw_io = IO::Memory.new(rg_len * 8)
             min_v : Float64? = nil
             max_v : Float64? = nil
@@ -615,8 +615,7 @@ module Querious
             stripe_stat.merge!(rg_stat)
             ri_entries << RowIndexEntry.new(positions, rg_stat)
           end
-          if pio = present_io
-            pb = pio.to_slice
+          if pb = present_bytes
             out_streams << {StreamInfo.new(StreamKind::Present, col_id, pb.size.to_u64), pb}
           end
           db = data_io.to_slice
@@ -631,12 +630,11 @@ module Querious
             rg_start = rg * stride
             rg_len = Math.min(stride, n_rows - rg_start)
             positions = [] of UInt64
-            if pio = present_io
-              positions << pio.size.to_u64
-              encode_present_rg(col, rg_start, rg_len, pio, comp, bsize)
+            if ppos = present_positions
+              positions.concat(ppos[rg])
             end
-            positions << data_io.size.to_u64
-            positions << sec_io.size.to_u64
+            record_stream_pos(positions, comp, data_io.size.to_u64, is_rle: true)
+            record_stream_pos(positions, comp, sec_io.size.to_u64, is_rle: true)
 
             secs_arr = Array(Int64).new(rg_len)
             nanos_arr = Array(Int64).new(rg_len)
@@ -676,8 +674,7 @@ module Querious
             stripe_stat.merge!(rg_stat)
             ri_entries << RowIndexEntry.new(positions, rg_stat)
           end
-          if pio = present_io
-            pb = pio.to_slice
+          if pb = present_bytes
             out_streams << {StreamInfo.new(StreamKind::Present, col_id, pb.size.to_u64), pb}
           end
           db = data_io.to_slice
@@ -686,9 +683,9 @@ module Querious
           out_streams << {StreamInfo.new(StreamKind::Secondary, col_id, sb.size.to_u64), sb}
           {ColumnEncoding.new(ColumnEncodingKind::DirectV2), stripe_stat, RowIndex.new(ri_entries), out_streams}
         when .utf8_view?
-          encode_string_column(col.as(Columnar::Utf8ViewArray), col_id, n_rows, stride, num_rgs, present_io)
+          encode_string_column(col.as(Columnar::Utf8ViewArray), col_id, n_rows, stride, num_rgs, present_bytes, present_positions)
         when .binary_view?
-          encode_binary_column(col.as(Columnar::BinaryViewArray), col_id, n_rows, stride, num_rgs, present_io)
+          encode_binary_column(col.as(Columnar::BinaryViewArray), col_id, n_rows, stride, num_rgs, present_bytes, present_positions)
         else
           raise UnsupportedError.new("Unsupported ORC writer column type: #{dt}")
         end
@@ -700,7 +697,8 @@ module Querious
         n_rows : Int32,
         stride : Int32,
         num_rgs : Int32,
-        present_io : IO::Memory?,
+        present_bytes : Bytes?,
+        present_positions : Array(Array(UInt64))?,
       ) : {ColumnEncoding, ColumnStatistics, RowIndex, Array({StreamInfo, Bytes})}
         comp = @options.compression
         bsize = @options.compression_block_size
@@ -752,11 +750,10 @@ module Querious
             rg_start = rg * stride
             rg_len = Math.min(stride, n_rows - rg_start)
             positions = [] of UInt64
-            if pio = present_io
-              positions << pio.size.to_u64
-              encode_present_rg(arr, rg_start, rg_len, pio, comp, bsize)
+            if ppos = present_positions
+              positions.concat(ppos[rg])
             end
-            positions << data_io.size.to_u64
+            record_stream_pos(positions, comp, data_io.size.to_u64, is_rle: true)
 
             indices = Array(Int64).new(rg_len)
             min_s : String? = nil
@@ -790,8 +787,7 @@ module Querious
             ri_entries << RowIndexEntry.new(positions, rg_stat)
           end
 
-          if pio = present_io
-            pb = pio.to_slice
+          if pb = present_bytes
             out_streams << {StreamInfo.new(StreamKind::Present, col_id, pb.size.to_u64), pb}
           end
           db = data_io.to_slice
@@ -812,12 +808,11 @@ module Querious
             rg_start = rg * stride
             rg_len = Math.min(stride, n_rows - rg_start)
             positions = [] of UInt64
-            if pio = present_io
-              positions << pio.size.to_u64
-              encode_present_rg(arr, rg_start, rg_len, pio, comp, bsize)
+            if ppos = present_positions
+              positions.concat(ppos[rg])
             end
-            positions << data_io.size.to_u64
-            positions << len_io.size.to_u64
+            record_stream_pos(positions, comp, data_io.size.to_u64, is_rle: false)
+            record_stream_pos(positions, comp, len_io.size.to_u64, is_rle: true)
 
             raw_bytes_io = IO::Memory.new
             lens = Array(Int64).new(rg_len)
@@ -855,8 +850,7 @@ module Querious
             ri_entries << RowIndexEntry.new(positions, rg_stat)
           end
 
-          if pio = present_io
-            pb = pio.to_slice
+          if pb = present_bytes
             out_streams << {StreamInfo.new(StreamKind::Present, col_id, pb.size.to_u64), pb}
           end
           db = data_io.to_slice
@@ -878,7 +872,8 @@ module Querious
         n_rows : Int32,
         stride : Int32,
         num_rgs : Int32,
-        present_io : IO::Memory?,
+        present_bytes : Bytes?,
+        present_positions : Array(Array(UInt64))?,
       ) : {ColumnEncoding, ColumnStatistics, RowIndex, Array({StreamInfo, Bytes})}
         comp = @options.compression
         bsize = @options.compression_block_size
@@ -892,12 +887,11 @@ module Querious
           rg_start = rg * stride
           rg_len = Math.min(stride, n_rows - rg_start)
           positions = [] of UInt64
-          if pio = present_io
-            positions << pio.size.to_u64
-            encode_present_rg(arr, rg_start, rg_len, pio, comp, bsize)
+          if ppos = present_positions
+            positions.concat(ppos[rg])
           end
-          positions << data_io.size.to_u64
-          positions << len_io.size.to_u64
+          record_stream_pos(positions, comp, data_io.size.to_u64, is_rle: false)
+          record_stream_pos(positions, comp, len_io.size.to_u64, is_rle: true)
 
           raw_bytes_io = IO::Memory.new
           lens = Array(Int64).new(rg_len)
@@ -930,8 +924,7 @@ module Querious
           ri_entries << RowIndexEntry.new(positions, rg_stat)
         end
 
-        if pio = present_io
-          pb = pio.to_slice
+        if pb = present_bytes
           out_streams << {StreamInfo.new(StreamKind::Present, col_id, pb.size.to_u64), pb}
         end
         db = data_io.to_slice
@@ -946,17 +939,82 @@ module Querious
         }
       end
 
-      private def encode_present_rg(
-        col : Columnar::ColumnArray,
-        rg_start : Int32,
-        rg_len : Int32,
-        present_io : IO::Memory,
+      # Encodes a stripe-wide continuous `BooleanRle` stream (for `PRESENT` or `Boolean` `DATA`),
+      # computing exact Apache ORC v1 spec `RowIndexEntry.positions` for each row group:
+      # - compressed: `[chunk_offset, decompressed_offset, byte_rle_offset, bit_offset]`
+      # - uncompressed: `[raw_offset, byte_rle_offset, bit_offset]`
+      private def encode_continuous_boolean_stream(
+        total_bits : Int32,
+        rg_bit_starts : Array(Int32),
         comp : CompressionKind,
         bsize : Int32,
-      ) : Nil
-        raw_p = IO::Memory.new
-        BooleanRle.encode_from_proc(rg_len, raw_p) { |k| col.valid?(rg_start + k) }
-        CompressionChunkCodec.write_compressed_chunks(present_io, raw_p.to_slice, comp, bsize)
+        & : Int32 -> Bool
+      ) : {Bytes, Array(Array(UInt64))}
+        if total_bits == 0
+          empty_pos = comp.none? ? [0_u64, 0_u64, 0_u64] : [0_u64, 0_u64, 0_u64, 0_u64]
+          return {Bytes.empty, Array(Array(UInt64)).new(rg_bit_starts.size) { empty_pos.dup }}
+        end
+
+        num_bytes = (total_bits + 7) >> 3
+        packed = Bytes.new(num_bytes, 0_u8)
+        total_bits.times do |i|
+          if yield i
+            packed[i >> 3] |= (0x80_u8 >> (i & 7))
+          end
+        end
+
+        raw_io = IO::Memory.new(num_bytes + 8)
+        runs = ByteRle.encode_tracked(packed, raw_io)
+        raw_bytes = raw_io.to_slice
+
+        comp_io = IO::Memory.new(raw_bytes.size + 16)
+        chunks = CompressionChunkCodec.write_compressed_chunks_tracked(comp_io, raw_bytes, comp, bsize)
+        comp_bytes = comp_io.to_slice
+
+        positions_per_rg = Array(Array(UInt64)).new(rg_bit_starts.size)
+        run_idx = 0
+        chunk_idx = 0
+
+        rg_bit_starts.each do |bit_start|
+          if bit_start >= total_bits
+            if comp.none?
+              positions_per_rg << [raw_bytes.size.to_u64, 0_u64, 0_u64]
+            else
+              positions_per_rg << [comp_bytes.size.to_u64, 0_u64, 0_u64, 0_u64]
+            end
+            next
+          end
+
+          byte_idx = bit_start >> 3
+          bit_off = bit_start & 7
+
+          while run_idx + 1 < runs.size && byte_idx >= runs[run_idx].out_start + runs[run_idx].out_len
+            run_idx += 1
+          end
+          run = runs[run_idx]
+          raw_off = run.raw_offset
+          rle_off = byte_idx - run.out_start
+
+          if comp.none?
+            positions_per_rg << [raw_off.to_u64, rle_off.to_u64, bit_off.to_u64]
+          else
+            while chunk_idx + 1 < chunks.size && raw_off >= chunks[chunk_idx].raw_end
+              chunk_idx += 1
+            end
+            chunk = chunks[chunk_idx]
+            decomp_off = raw_off - chunk.raw_start
+            positions_per_rg << [chunk.comp_start.to_u64, decomp_off.to_u64, rle_off.to_u64, bit_off.to_u64]
+          end
+        end
+
+        {comp_bytes, positions_per_rg}
+      end
+
+      @[AlwaysInline]
+      private def record_stream_pos(positions : Array(UInt64), comp : CompressionKind, offset : UInt64, is_rle : Bool) : Nil
+        positions << offset
+        positions << 0_u64 unless comp.none?
+        positions << 0_u64 if is_rle
       end
 
       @[AlwaysInline]

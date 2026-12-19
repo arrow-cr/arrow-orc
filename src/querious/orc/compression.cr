@@ -1,4 +1,5 @@
 require "compress/deflate"
+require "querious-columnar"
 require "./proto"
 
 module Querious
@@ -11,65 +12,145 @@ module Querious
       HASH_SIZE       = 1 << HASH_BITS
       MAX_COPY_OFFSET = 65_535
 
+      # Reads the uncompressed byte length from a Snappy block header without decompressing.
+      @[AlwaysInline]
+      def uncompressed_length(src : Bytes) : Int32
+        return 0 if src.empty?
+        len, _ = read_uvarint_ptr(src.to_unsafe, src.to_unsafe + src.size)
+        len.to_i32
+      end
+
       def decompress(src : Bytes) : Bytes
         return Bytes.empty if src.empty?
-        pos = 0
-        uncompressed_len, pos = read_uvarint(src, pos)
-        return Bytes.empty if uncompressed_len == 0
+        s = src.to_unsafe
+        s_end = s + src.size
+        uncompressed_len, s = read_uvarint_ptr(s, s_end)
+        return Bytes.empty if uncompressed_len == 0_u64
 
-        dst = Bytes.new(uncompressed_len.to_i32)
-        out_pos = 0
-        src_len = src.size
+        ulen = uncompressed_len.to_i32
+        dst = Bytes.new(ulen)
+        decompress_body(s, s_end, dst.to_unsafe, ulen)
+        dst
+      end
 
-        while pos < src_len
-          tag = src[pos]
-          pos += 1
+      # Decompresses a Snappy block directly into `dst_ptr` (which must have capacity >= `dst_cap`).
+      # Returns the exact number of uncompressed bytes written.
+      def decompress_into(src : Bytes, dst_ptr : Pointer(UInt8), dst_cap : Int32) : Int32
+        return 0 if src.empty?
+        s = src.to_unsafe
+        s_end = s + src.size
+        uncompressed_len, s = read_uvarint_ptr(s, s_end)
+        ulen = uncompressed_len.to_i32
+        return 0 if ulen == 0
+        raise FormatError.new("Snappy output (#{ulen}) exceeds destination capacity (#{dst_cap})") if ulen > dst_cap
+        decompress_body(s, s_end, dst_ptr, ulen)
+        ulen
+      end
+
+      private def decompress_body(s : Pointer(UInt8), s_end : Pointer(UInt8), d_base : Pointer(UInt8), ulen : Int32) : Nil
+        d = d_base
+        d_end = d_base + ulen
+
+        while s < s_end
+          tag = s.value
+          s += 1
           tag_type = tag & 0x03_u8
 
-          case tag_type
-          when 0_u8
+          if tag_type == 0_u8
             len_code = (tag >> 2).to_i32
             lit_len = if len_code < 60
                         len_code + 1
                       else
                         extra_bytes = len_code - 59
-                        raise FormatError.new("Truncated Snappy literal length") if pos + extra_bytes > src_len
-                        val = 0
-                        extra_bytes.times { |k| val |= src[pos + k].to_i32 << (k * 8) }
-                        pos += extra_bytes
+                        raise FormatError.new("Truncated Snappy literal length") if s + extra_bytes > s_end
+                        val = case extra_bytes
+                              when 1 then s[0].to_i32
+                              when 2 then s[0].to_i32 | (s[1].to_i32 << 8)
+                              when 3 then s[0].to_i32 | (s[1].to_i32 << 8) | (s[2].to_i32 << 16)
+                              else        (s[0].to_u32 | (s[1].to_u32 << 8) | (s[2].to_u32 << 16) | (s[3].to_u32 << 24)).to_i32
+                              end
+                        s += extra_bytes
                         val + 1
                       end
-            raise FormatError.new("Truncated Snappy literal") if pos + lit_len > src_len
-            raise FormatError.new("Snappy literal overflow") if out_pos + lit_len > dst.size
-            src[pos, lit_len].copy_to(dst[out_pos, lit_len])
-            pos += lit_len
-            out_pos += lit_len
-          when 1_u8
-            raise FormatError.new("Truncated Snappy copy-1") if pos >= src_len
+            raise FormatError.new("Truncated Snappy literal") if s + lit_len > s_end
+            raise FormatError.new("Snappy literal overflow") if d + lit_len > d_end
+            if lit_len <= 16 && s + 16 <= s_end && d + 16 <= d_end
+              Intrinsics.memcpy(d.as(Void*), s.as(Void*), 8_u64, false)
+              if lit_len > 8
+                Intrinsics.memcpy((d + 8).as(Void*), (s + 8).as(Void*), 8_u64, false)
+              end
+            else
+              Intrinsics.memcpy(d.as(Void*), s.as(Void*), lit_len.to_u64, false)
+            end
+            s += lit_len
+            d += lit_len
+          elsif tag_type == 1_u8
+            raise FormatError.new("Truncated Snappy copy-1") if s >= s_end
             copy_len = ((tag >> 2) & 0x07_u8).to_i32 + 4
-            offset = (((tag & 0xE0_u8).to_i32) << 3) | src[pos].to_i32
-            pos += 1
-            out_pos = copy_match(dst, out_pos, offset, copy_len)
-          when 2_u8
-            raise FormatError.new("Truncated Snappy copy-2") if pos + 2 > src_len
+            offset = (((tag & 0xE0_u8).to_i32) << 3) | s.value.to_i32
+            s += 1
+            d = copy_match_ptr(d_base, d, d_end, offset, copy_len)
+          elsif tag_type == 2_u8
+            raise FormatError.new("Truncated Snappy copy-2") if s + 2 > s_end
             copy_len = (tag >> 2).to_i32 + 1
-            offset = src[pos].to_i32 | (src[pos + 1].to_i32 << 8)
-            pos += 2
-            out_pos = copy_match(dst, out_pos, offset, copy_len)
+            offset = s[0].to_i32 | (s[1].to_i32 << 8)
+            s += 2
+            d = copy_match_ptr(d_base, d, d_end, offset, copy_len)
           else
-            raise FormatError.new("Truncated Snappy copy-4") if pos + 4 > src_len
+            raise FormatError.new("Truncated Snappy copy-4") if s + 4 > s_end
             copy_len = (tag >> 2).to_i32 + 1
-            offset = (src[pos].to_u32 |
-                      (src[pos + 1].to_u32 << 8) |
-                      (src[pos + 2].to_u32 << 16) |
-                      (src[pos + 3].to_u32 << 24)).to_i32
-            pos += 4
-            out_pos = copy_match(dst, out_pos, offset, copy_len)
+            offset = (s[0].to_u32 |
+                      (s[1].to_u32 << 8) |
+                      (s[2].to_u32 << 16) |
+                      (s[3].to_u32 << 24)).to_i32
+            s += 4
+            d = copy_match_ptr(d_base, d, d_end, offset, copy_len)
           end
         end
 
-        raise FormatError.new("Snappy output size mismatch: expected #{dst.size}, got #{out_pos}") unless out_pos == dst.size
-        dst
+        out_len = (d - d_base).to_i32
+        raise FormatError.new("Snappy output size mismatch: expected #{ulen}, got #{out_len}") unless out_len == ulen
+      end
+
+      @[AlwaysInline]
+      private def copy_match_ptr(
+        d_base : Pointer(UInt8),
+        d : Pointer(UInt8),
+        d_end : Pointer(UInt8),
+        offset : Int32,
+        copy_len : Int32,
+      ) : Pointer(UInt8)
+        raise FormatError.new("Invalid Snappy copy offset #{offset}") if offset <= 0 || (d - d_base) < offset
+        raise FormatError.new("Snappy copy overflow") if d + copy_len > d_end
+        src = d - offset
+        if offset >= 8 && d + 16 <= d_end
+          if copy_len <= 8
+            Intrinsics.memcpy(d.as(Void*), src.as(Void*), 8_u64, false)
+          elsif copy_len <= 16
+            Intrinsics.memcpy(d.as(Void*), src.as(Void*), 8_u64, false)
+            Intrinsics.memcpy((d + 8).as(Void*), (src + 8).as(Void*), 8_u64, false)
+          else
+            off = 0
+            while off + 8 <= copy_len
+              Intrinsics.memcpy((d + off).as(Void*), (src + off).as(Void*), 8_u64, false)
+              off += 8
+            end
+            if off < copy_len
+              Intrinsics.memcpy((d + copy_len - 8).as(Void*), (src + copy_len - 8).as(Void*), 8_u64, false)
+            end
+          end
+        elsif offset >= copy_len
+          Intrinsics.memcpy(d.as(Void*), src.as(Void*), copy_len.to_u64, false)
+        elsif offset == 1
+          Intrinsics.memset(d.as(Void*), src.value, copy_len.to_u64, false)
+        else
+          k = 0
+          while k < copy_len
+            d[k] = src[k]
+            k += 1
+          end
+        end
+        d + copy_len
       end
 
       def compress(src : Bytes) : Bytes
@@ -125,19 +206,6 @@ module Querious
         ((v &* 0x1e35a7bd_u32) >> (32 - HASH_BITS)).to_i32
       end
 
-      @[AlwaysInline]
-      private def copy_match(dst : Bytes, out_pos : Int32, offset : Int32, copy_len : Int32) : Int32
-        raise FormatError.new("Invalid Snappy copy offset #{offset}") if offset <= 0 || offset > out_pos
-        raise FormatError.new("Snappy copy overflow") if out_pos + copy_len > dst.size
-        src_pos = out_pos - offset
-        if offset >= copy_len
-          dst[src_pos, copy_len].copy_to(dst[out_pos, copy_len])
-        else
-          copy_len.times { |k| dst[out_pos + k] = dst[src_pos + k] }
-        end
-        out_pos + copy_len
-      end
-
       private def emit_literal(io : IO, lit : Bytes) : Nil
         len = lit.size
         return if len == 0
@@ -189,16 +257,17 @@ module Querious
         io.write_byte(((offset >> 8) & 0xFF).to_u8)
       end
 
-      private def read_uvarint(src : Bytes, pos : Int32) : {UInt64, Int32}
+      @[AlwaysInline]
+      private def read_uvarint_ptr(s : Pointer(UInt8), s_end : Pointer(UInt8)) : {UInt64, Pointer(UInt8)}
         res = 0_u64
         shift = 0
-        i = pos
+        p = s
         loop do
-          raise FormatError.new("Unexpected EOF in Snappy varint") if i >= src.size
-          b = src[i]
-          i += 1
+          raise FormatError.new("Unexpected EOF in Snappy varint") if p >= s_end
+          b = p.value
+          p += 1
           res |= ((b & 0x7F_u8).to_u64 << shift)
-          return {res, i} if (b & 0x80_u8) == 0_u8
+          return {res, p} if (b & 0x80_u8) == 0_u8
           shift += 7
           raise FormatError.new("Snappy varint overflow") if shift >= 64
         end
@@ -228,6 +297,16 @@ module Querious
       extend self
 
       DEFAULT_BLOCK_SIZE = 262_144 # 256 KiB
+
+      # Tracks the mapping from raw uncompressed byte ranges to compressed chunk offsets.
+      struct ChunkPos
+        getter raw_start : Int32
+        getter raw_end : Int32
+        getter comp_start : Int32
+
+        def initialize(@raw_start : Int32, @raw_end : Int32, @comp_start : Int32)
+        end
+      end
 
       def compress_stream(
         raw : Bytes,
@@ -270,17 +349,74 @@ module Querious
         end
       end
 
+      # Compresses `raw` into `io` and returns the chunk offset table for building
+      # spec-compliant `RowIndexEntry.positions` on continuous streams.
+      def write_compressed_chunks_tracked(
+        io : IO::Memory,
+        raw : Bytes,
+        kind : CompressionKind,
+        block_size : Int32 = DEFAULT_BLOCK_SIZE,
+      ) : Array(ChunkPos)
+        chunks = [] of ChunkPos
+        if kind.none?
+          unless raw.empty?
+            chunks << ChunkPos.new(0, raw.size, io.size)
+            io.write(raw)
+          end
+          return chunks
+        end
+
+        pos = 0
+        n = raw.size
+        while pos < n
+          comp_start = io.size
+          chunk_len = Math.min(block_size, n - pos)
+          slice = raw[pos, chunk_len]
+          compressed = compress_block(slice, kind)
+          if compressed.size < slice.size
+            write_chunk_header(io, compressed.size, original: false)
+            io.write(compressed)
+          else
+            write_chunk_header(io, slice.size, original: true)
+            io.write(slice)
+          end
+          chunks << ChunkPos.new(pos, pos + chunk_len, comp_start)
+          pos += chunk_len
+        end
+        chunks
+      end
+
       def decompress_stream(compressed : Bytes, kind : CompressionKind) : Bytes
         return compressed if kind.none? || compressed.empty?
 
-        io = IO::Memory.new(compressed.size * 2)
-        pos = 0
         n = compressed.size
+        raise FormatError.new("Truncated ORC compression chunk header at offset 0") if n < 3
+        p = compressed.to_unsafe
+        header0 = p[0].to_u32 | (p[1].to_u32 << 8) | (p[2].to_u32 << 16)
+        is_orig0 = (header0 & 1_u32) != 0_u32
+        len0 = (header0 >> 1).to_i32
+        raise FormatError.new("Truncated ORC compression chunk payload (#{len0} bytes at 3/#{n})") if 3 + len0 > n
+
+        # Fast path: single-chunk stream (avoids IO::Memory allocation and extra memcpy!)
+        if 3 + len0 == n
+          payload = compressed[3, len0]
+          return is_orig0 ? payload : decompress_block(payload, kind)
+        end
+
+        # Multi-chunk Snappy fast path: pre-calculate exact uncompressed length and decompress directly
+        if kind.snappy?
+          total_uncomp = compute_snappy_stream_uncompressed_size(compressed)
+          return Bytes.empty if total_uncomp == 0
+          dst = Bytes.new(total_uncomp)
+          decompress_snappy_stream_into(compressed, dst.to_unsafe, total_uncomp)
+          return dst
+        end
+
+        io = IO::Memory.new(n * 2)
+        pos = 0
         while pos < n
           raise FormatError.new("Truncated ORC compression chunk header at offset #{pos}") if pos + 3 > n
-          header = compressed[pos].to_u32 |
-                   (compressed[pos + 1].to_u32 << 8) |
-                   (compressed[pos + 2].to_u32 << 16)
+          header = p[pos].to_u32 | (p[pos + 1].to_u32 << 8) | (p[pos + 2].to_u32 << 16)
           pos += 3
           is_original = (header & 1_u32) != 0_u32
           chunk_len = (header >> 1).to_i32
@@ -296,8 +432,45 @@ module Querious
         io.to_slice
       end
 
-      # Decompresses a single ORC compression chunk sequence starting at `chunk_offset`
-      # up to `chunk_end_offset` (or end of `compressed`).
+      # Decompresses an ORC stream directly into a newly allocated `AlignedBuffer` from `pool`,
+      # avoiding intermediate GC `Bytes` copies for Snappy and uncompressed streams.
+      def decompress_stream_to_aligned(
+        compressed : Bytes,
+        kind : CompressionKind,
+        pool : Columnar::MemoryPool,
+      ) : {Columnar::AlignedBuffer, Int32}
+        if compressed.empty?
+          return {Columnar::AlignedBuffer.allocate(0_i64, pool: pool, zero: false), 0}
+        end
+
+        if kind.none?
+          buf = Columnar::AlignedBuffer.allocate(compressed.size.to_i64, pool: pool, zero: false)
+          Intrinsics.memcpy(buf.data_ptr.as(Void*), compressed.to_unsafe.as(Void*), compressed.size.to_u64, false)
+          return {buf, compressed.size}
+        end
+
+        if kind.snappy?
+          total_uncomp = compute_snappy_stream_uncompressed_size(compressed)
+          buf = Columnar::AlignedBuffer.allocate(total_uncomp.to_i64, pool: pool, zero: false)
+          begin
+            decompress_snappy_stream_into(compressed, buf.data_ptr, total_uncomp) if total_uncomp > 0
+            return {buf, total_uncomp}
+          rescue ex
+            buf.release
+            raise ex
+          end
+        end
+
+        raw = decompress_stream(compressed, kind)
+        buf = Columnar::AlignedBuffer.allocate(raw.size.to_i64, pool: pool, zero: false)
+        if raw.size > 0
+          Intrinsics.memcpy(buf.data_ptr.as(Void*), raw.to_unsafe.as(Void*), raw.size.to_u64, false)
+        end
+        {buf, raw.size}
+      end
+
+      # Decompresses a single ORC compression chunk sequence starting at `start_offset`
+      # up to `end_offset` (or end of `compressed`).
       def decompress_slice(
         compressed : Bytes,
         kind : CompressionKind,
@@ -306,6 +479,50 @@ module Querious
       ) : Bytes
         return Bytes.empty if start_offset >= end_offset
         decompress_stream(compressed[start_offset, end_offset - start_offset], kind)
+      end
+
+      private def compute_snappy_stream_uncompressed_size(compressed : Bytes) : Int32
+        p = compressed.to_unsafe
+        n = compressed.size
+        pos = 0
+        total = 0
+        while pos < n
+          raise FormatError.new("Truncated ORC compression chunk header at offset #{pos}") if pos + 3 > n
+          header = p[pos].to_u32 | (p[pos + 1].to_u32 << 8) | (p[pos + 2].to_u32 << 16)
+          pos += 3
+          is_original = (header & 1_u32) != 0_u32
+          chunk_len = (header >> 1).to_i32
+          raise FormatError.new("Truncated ORC compression chunk payload (#{chunk_len} bytes at #{pos}/#{n})") if pos + chunk_len > n
+          if is_original
+            total += chunk_len
+          else
+            total += SnappyCodec.uncompressed_length(compressed[pos, chunk_len])
+          end
+          pos += chunk_len
+        end
+        total
+      end
+
+      private def decompress_snappy_stream_into(compressed : Bytes, dst_ptr : Pointer(UInt8), dst_cap : Int32) : Int32
+        p = compressed.to_unsafe
+        n = compressed.size
+        pos = 0
+        out_pos = 0
+        while pos < n
+          header = p[pos].to_u32 | (p[pos + 1].to_u32 << 8) | (p[pos + 2].to_u32 << 16)
+          pos += 3
+          is_original = (header & 1_u32) != 0_u32
+          chunk_len = (header >> 1).to_i32
+          if is_original
+            Intrinsics.memcpy((dst_ptr + out_pos).as(Void*), (p + pos).as(Void*), chunk_len.to_u64, false)
+            out_pos += chunk_len
+          else
+            written = SnappyCodec.decompress_into(compressed[pos, chunk_len], dst_ptr + out_pos, dst_cap - out_pos)
+            out_pos += written
+          end
+          pos += chunk_len
+        end
+        out_pos
       end
 
       private def write_chunk_header(io : IO, length : Int32, original : Bool) : Nil
