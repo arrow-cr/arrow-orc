@@ -1,0 +1,25 @@
+name: querious-orc
+version: 0.1.0
+
+authors:
+  - Stephen Belanger
+
+description: |
+  Pure-Crystal Apache ORC v0.12 binary columnar reader & writer with protobuf
+  PostScript/Footer/StripeFooter, RLEv1/RLEv2, Present bitmaps, Direct & Dictionary
+  strings, zlib/snappy compression chunks, stripe & row-group statistics pruning,
+  and OrcTableProvider for Querious.
+
+crystal: '>= 1.22.0'
+license: MIT
+
+dependencies:
+  querious-columnar:
+    github: querious-cr/columnar
+    branch: main
+  querious-engine:
+    github: querious-cr/engine
+    branch: main
+  object-store:
+    github: querious-cr/object-store
+    branch: main
