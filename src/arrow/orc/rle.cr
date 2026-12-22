@@ -1,8 +1,8 @@
-require "querious-columnar"
+require "arrow-array"
 require "./proto"
 
-module Querious
-  module Orc
+module Arrow
+  module ORC
     # Byte RLE encoder & decoder per Apache ORC specification:
     # - Control byte `c : Int8 >= 0`: repeat the following single byte `c + 3` times (`3..130`).
     # - Control byte `c : Int8 < 0`: `-c` literal bytes follow (`1..128`).
@@ -284,7 +284,7 @@ module Querious
       end
 
       # Decodes `count` bits from an ORC `BooleanRle` stream directly into an Arrow
-      # LSB-first `Columnar::ValidityBitmap` allocated from `pool`, returning
+      # LSB-first `Arrow::ValidityBitmap` allocated from `pool`, returning
       # `{bitmap, valid_count}` using a 256-entry bit-reversal LUT and hardware popcount.
       def decode_to_validity_bitmap(
         src : Bytes,
@@ -292,13 +292,13 @@ module Querious
         rle_skip : Int32,
         bit_skip : Int32,
         count : Int32,
-        pool : Columnar::MemoryPool,
-      ) : {Columnar::ValidityBitmap, Int32}
-        words = Columnar::ValidityBitmap.words_for_bits(count)
-        buf = Columnar::AlignedBuffer.allocate(words.to_i64 * 8_i64, pool: pool, zero: true)
+        pool : Arrow::MemoryPool,
+      ) : {Arrow::ValidityBitmap, Int32}
+        words = Arrow::ValidityBitmap.words_for_bits(count)
+        buf = Arrow::AlignedBuffer.allocate(words.to_i64 * 8_i64, pool: pool, zero: true)
         begin
           if count == 0
-            return {Columnar::ValidityBitmap.new(buf, 0, 0, 0), 0}
+            return {Arrow::ValidityBitmap.new(buf, 0, 0, 0), 0}
           end
 
           num_bytes = (count + 7) >> 3
@@ -341,7 +341,7 @@ module Querious
             w += 1
           end
 
-          {Columnar::ValidityBitmap.new(buf, 0, count, count - valid_count), valid_count}
+          {Arrow::ValidityBitmap.new(buf, 0, count, count - valid_count), valid_count}
         rescue ex
           buf.release
           raise ex

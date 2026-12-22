@@ -1,25 +1,25 @@
-name: querious-orc
+name: arrow-orc
 version: 0.1.0
 
 authors:
   - Stephen Belanger
 
 description: |
-  Pure-Crystal Apache ORC v0.12 binary columnar reader & writer with protobuf
-  PostScript/Footer/StripeFooter, RLEv1/RLEv2, Present bitmaps, Direct & Dictionary
-  strings, zlib/snappy compression chunks, stripe & row-group statistics pruning,
-  and OrcTableProvider for Querious.
+  Pure-Crystal Apache ORC v0.12 columnar file reader and writer (Protobuf
+  metadata, NONE/ZLIB/SNAPPY compression chunks, Byte/Boolean/Integer RLE v1 & v2,
+  DICTIONARY_V2 strings, stripe/row-group pruning, projection pushdown, and
+  off-GC Arrow RecordBatch streaming) under `Arrow::ORC`.
+
+dependencies:
+  arrow-array:
+    github: arrow-cr/arrow-array
+    branch: main
+  arrow-select:
+    github: arrow-cr/arrow-select
+    branch: main
+  object-store:
+    github: object-store-cr/object-store
+    branch: main
 
 crystal: '>= 1.22.0'
 license: MIT
-
-dependencies:
-  querious-columnar:
-    github: querious-cr/columnar
-    branch: main
-  querious-engine:
-    github: querious-cr/engine
-    branch: main
-  object-store:
-    github: querious-cr/object-store
-    branch: main

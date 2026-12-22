@@ -1,9 +1,9 @@
 require "compress/deflate"
-require "querious-columnar"
+require "arrow-array"
 require "./proto"
 
-module Querious
-  module Orc
+module Arrow
+  module ORC
     # Pure-Crystal Snappy block compressor/decompressor for ORC `SNAPPY` chunks.
     module SnappyCodec
       extend self
@@ -437,21 +437,21 @@ module Querious
       def decompress_stream_to_aligned(
         compressed : Bytes,
         kind : CompressionKind,
-        pool : Columnar::MemoryPool,
-      ) : {Columnar::AlignedBuffer, Int32}
+        pool : Arrow::MemoryPool,
+      ) : {Arrow::AlignedBuffer, Int32}
         if compressed.empty?
-          return {Columnar::AlignedBuffer.allocate(0_i64, pool: pool, zero: false), 0}
+          return {Arrow::AlignedBuffer.allocate(0_i64, pool: pool, zero: false), 0}
         end
 
         if kind.none?
-          buf = Columnar::AlignedBuffer.allocate(compressed.size.to_i64, pool: pool, zero: false)
+          buf = Arrow::AlignedBuffer.allocate(compressed.size.to_i64, pool: pool, zero: false)
           Intrinsics.memcpy(buf.data_ptr.as(Void*), compressed.to_unsafe.as(Void*), compressed.size.to_u64, false)
           return {buf, compressed.size}
         end
 
         if kind.snappy?
           total_uncomp = compute_snappy_stream_uncompressed_size(compressed)
-          buf = Columnar::AlignedBuffer.allocate(total_uncomp.to_i64, pool: pool, zero: false)
+          buf = Arrow::AlignedBuffer.allocate(total_uncomp.to_i64, pool: pool, zero: false)
           begin
             decompress_snappy_stream_into(compressed, buf.data_ptr, total_uncomp) if total_uncomp > 0
             return {buf, total_uncomp}
@@ -462,7 +462,7 @@ module Querious
         end
 
         raw = decompress_stream(compressed, kind)
-        buf = Columnar::AlignedBuffer.allocate(raw.size.to_i64, pool: pool, zero: false)
+        buf = Arrow::AlignedBuffer.allocate(raw.size.to_i64, pool: pool, zero: false)
         if raw.size > 0
           Intrinsics.memcpy(buf.data_ptr.as(Void*), raw.to_unsafe.as(Void*), raw.size.to_u64, false)
         end

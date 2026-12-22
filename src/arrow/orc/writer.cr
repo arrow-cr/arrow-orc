@@ -1,11 +1,12 @@
-require "querious-columnar"
+require "arrow-array"
+require "arrow-select"
 require "object-store"
 require "./proto"
 require "./compression"
 require "./rle"
 
-module Querious
-  module Orc
+module Arrow
+  module ORC
     struct WriterOptions
       getter compression : CompressionKind
       getter compression_block_size : Int32
@@ -26,13 +27,13 @@ module Querious
       end
     end
 
-    # Maps between `Querious::Columnar::Schema` and ORC `Array(OrcType)`.
+    # Maps between `Arrow::Schema` and ORC `Array(OrcType)`.
     module OrcSchemaMapper
       extend self
 
-      TIME_UNIT_META_KEY = "querious.time_units"
+      TIME_UNIT_META_KEY = "arrow.time_units"
 
-      def to_orc_types(schema : Columnar::Schema) : Array(OrcType)
+      def to_orc_types(schema : Arrow::Schema) : Array(OrcType)
         types = Array(OrcType).new(schema.size + 1)
         subtypes = Array(UInt32).new(schema.size) { |i| (i + 1).to_u32 }
         names = schema.fields.map(&.name)
@@ -44,7 +45,7 @@ module Querious
         types
       end
 
-      def arrow_to_orc_kind(dt : Columnar::DataType) : TypeKind
+      def arrow_to_orc_kind(dt : Arrow::DataType) : TypeKind
         case dt.kind
         when .boolean?     then TypeKind::Boolean
         when .int8?        then TypeKind::Byte
@@ -61,59 +62,59 @@ module Querious
         end
       end
 
-      def to_arrow_schema(footer : Footer) : Columnar::Schema
+      def to_arrow_schema(footer : Footer) : Arrow::Schema
         raise FormatError.new("ORC footer has no root type") if footer.types.empty?
         root = footer.types[0]
         raise FormatError.new("ORC root type must be STRUCT, got #{root.kind}") unless root.kind.struct?
 
         unit_overrides = parse_time_units(footer.metadata[TIME_UNIT_META_KEY]?)
-        fields = Array(Columnar::Field).new(root.subtypes.size)
+        fields = Array(Arrow::Field).new(root.subtypes.size)
         root.subtypes.each_with_index do |col_id, idx|
           name = root.field_names[idx]? || "col_#{idx}"
           orc_type = footer.types[col_id.to_i32]
           dt = orc_to_arrow_type(orc_type, unit_overrides[idx]?)
           has_null = footer.statistics[col_id.to_i32]?.try(&.has_null?)
           nullable = has_null.nil? ? true : true # ORC columns are nullable by default in schema
-          fields << Columnar::Field.new(name, dt, nullable: nullable)
+          fields << Arrow::Field.new(name, dt, nullable: nullable)
         end
-        Columnar::Schema.new(fields)
+        Arrow::Schema.new(fields)
       end
 
-      def encode_time_units(schema : Columnar::Schema) : Bytes?
+      def encode_time_units(schema : Arrow::Schema) : Bytes?
         parts = [] of String
         schema.fields.each_with_index do |f, idx|
           if f.data_type.kind.timestamp?
-            u = f.data_type.time_unit || Columnar::TimeUnit::Nanosecond
+            u = f.data_type.time_unit || Arrow::TimeUnit::Nanosecond
             parts << "#{idx}:#{u.value}"
           end
         end
         parts.empty? ? nil : parts.join(',').to_slice.dup
       end
 
-      private def parse_time_units(raw : Bytes?) : Hash(Int32, Columnar::TimeUnit)
-        res = {} of Int32 => Columnar::TimeUnit
+      private def parse_time_units(raw : Bytes?) : Hash(Int32, Arrow::TimeUnit)
+        res = {} of Int32 => Arrow::TimeUnit
         return res unless raw && !raw.empty?
         String.new(raw).split(',').each do |entry|
           pair = entry.split(':')
           next unless pair.size == 2
-          res[pair[0].to_i32] = Columnar::TimeUnit.from_value(pair[1].to_u8)
+          res[pair[0].to_i32] = Arrow::TimeUnit.from_value(pair[1].to_u8)
         end
         res
       end
 
-      private def orc_to_arrow_type(orc_type : OrcType, time_unit : Columnar::TimeUnit?) : Columnar::DataType
+      private def orc_to_arrow_type(orc_type : OrcType, time_unit : Arrow::TimeUnit?) : Arrow::DataType
         case orc_type.kind
-        when .boolean?                   then Columnar::DataType.boolean
-        when .byte?                      then Columnar::DataType.int8
-        when .short?                     then Columnar::DataType.int16
-        when .int?                       then Columnar::DataType.int32
-        when .long?                      then Columnar::DataType.int64
-        when .float?                     then Columnar::DataType.float32
-        when .double?                    then Columnar::DataType.float64
-        when .string?, .varchar?, .char? then Columnar::DataType.utf8_view
-        when .binary?                    then Columnar::DataType.binary_view
-        when .date?                      then Columnar::DataType.date32
-        when .timestamp?                 then Columnar::DataType.timestamp(time_unit || Columnar::TimeUnit::Nanosecond, "UTC")
+        when .boolean?                   then Arrow::DataType.boolean
+        when .byte?                      then Arrow::DataType.int8
+        when .short?                     then Arrow::DataType.int16
+        when .int?                       then Arrow::DataType.int32
+        when .long?                      then Arrow::DataType.int64
+        when .float?                     then Arrow::DataType.float32
+        when .double?                    then Arrow::DataType.float64
+        when .string?, .varchar?, .char? then Arrow::DataType.utf8_view
+        when .binary?                    then Arrow::DataType.binary_view
+        when .date?                      then Arrow::DataType.date32
+        when .timestamp?                 then Arrow::DataType.timestamp(time_unit || Arrow::TimeUnit::Nanosecond, "UTC")
         else                                  raise UnsupportedError.new("Unsupported ORC type: #{orc_type.kind}")
         end
       end
@@ -121,45 +122,45 @@ module Querious
 
     # Pure-Crystal Apache ORC v0.12 columnar file writer.
     class OrcWriter
-      getter schema : Columnar::Schema
+      getter schema : Arrow::Schema
       getter options : WriterOptions
       getter rows_written : Int64 = 0_i64
       getter? closed : Bool = false
 
       @io : IO
-      @pool : Columnar::MemoryPool
+      @pool : Arrow::MemoryPool
       @orc_types : Array(OrcType)
       @stripes : Array(StripeInformation)
       @stripe_stats : Array(StripeStatistics)
       @file_stats : Array(ColumnStatistics)
-      @buffered_batches : Array(Columnar::RecordBatch)
+      @buffered_batches : Array(Arrow::RecordBatch)
       @buffered_rows : Int32 = 0
       @current_offset : UInt64 = 0_u64
 
       def initialize(
         @io : IO,
-        @schema : Columnar::Schema,
+        @schema : Arrow::Schema,
         @options : WriterOptions = WriterOptions.new,
-        @pool : Columnar::MemoryPool = Columnar::MemoryPool.default,
+        @pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
       )
         @orc_types = OrcSchemaMapper.to_orc_types(@schema)
         @stripes = [] of StripeInformation
         @stripe_stats = [] of StripeStatistics
         @file_stats = Array(ColumnStatistics).new(@schema.size + 1) { ColumnStatistics.new }
-        @buffered_batches = [] of Columnar::RecordBatch
+        @buffered_batches = [] of Arrow::RecordBatch
 
         @io.write(ORC_MAGIC)
         @current_offset = ORC_MAGIC.size.to_u64
       end
 
-      def write_batch(batch : Columnar::RecordBatch) : Int64
+      def write_batch(batch : Arrow::RecordBatch) : Int64
         raise FormatError.new("OrcWriter is already closed") if @closed
         n = batch.row_count
         return 0_i64 if n == 0
 
         # Materialize selection vector if filtered so stripe columns are dense
         dense = if batch.filtered?
-                  Columnar::Kernels.compact(batch, @pool)
+                  Arrow::Kernels.compact(batch, @pool)
                 else
                   batch.retain
                 end
@@ -189,7 +190,7 @@ module Querious
         merged = if @buffered_batches.size == 1
                    @buffered_batches.pop
                  else
-                   m = Columnar::Kernels.concat_batches(@buffered_batches, @schema, @pool)
+                   m = Arrow::Kernels.concat_batches(@buffered_batches, @schema, @pool)
                    @buffered_batches.each(&.release)
                    @buffered_batches.clear
                    m
@@ -252,10 +253,10 @@ module Querious
       end
 
       def self.write_batches(
-        batches : Array(Columnar::RecordBatch),
-        schema : Columnar::Schema,
+        batches : Array(Arrow::RecordBatch),
+        schema : Arrow::Schema,
         options : WriterOptions = WriterOptions.new,
-        pool : Columnar::MemoryPool = Columnar::MemoryPool.default,
+        pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
       ) : Bytes
         io = IO::Memory.new
         writer = new(io, schema, options, pool)
@@ -270,10 +271,10 @@ module Querious
       def self.write_to_store(
         store : ::ObjectStore,
         path : String,
-        batches : Array(Columnar::RecordBatch),
-        schema : Columnar::Schema,
+        batches : Array(Arrow::RecordBatch),
+        schema : Arrow::Schema,
         options : WriterOptions = WriterOptions.new,
-        pool : Columnar::MemoryPool = Columnar::MemoryPool.default,
+        pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
       ) : Int64
         rows = 0_i64
         store.open_write(path) do |io|
@@ -287,7 +288,7 @@ module Querious
         rows
       end
 
-      private def write_stripe_batch(batch : Columnar::RecordBatch) : Nil
+      private def write_stripe_batch(batch : Arrow::RecordBatch) : Nil
         n_rows = batch.row_count
         stride = @options.row_index_stride
         num_rgs = (n_rows + stride - 1) // stride
@@ -352,8 +353,8 @@ module Querious
       end
 
       private def encode_column_for_stripe(
-        col : Columnar::ColumnArray,
-        dt : Columnar::DataType,
+        col : Arrow::ColumnArray,
+        dt : Arrow::DataType,
         col_id : UInt32,
         n_rows : Int32,
         stride : Int32,
@@ -378,7 +379,7 @@ module Querious
 
         case dt.kind
         when .boolean?
-          arr = col.as(Columnar::BooleanArray)
+          arr = col.as(Arrow::BooleanArray)
           all_bools = Array(Bool).new(n_rows - col.null_count)
           rg_bool_starts = Array(Int32).new(num_rgs)
           rg_stats = Array(ColumnStatistics).new(num_rgs)
@@ -426,7 +427,7 @@ module Querious
           out_streams << {StreamInfo.new(StreamKind::Data, col_id, db.size.to_u64), db}
           {ColumnEncoding.new(ColumnEncodingKind::Direct), stripe_stat, RowIndex.new(ri_entries), out_streams}
         when .int8?
-          arr = col.as(Columnar::Int8Array)
+          arr = col.as(Arrow::Int8Array)
           data_io = IO::Memory.new
           num_rgs.times do |rg|
             rg_start = rg * stride
@@ -527,7 +528,7 @@ module Querious
           out_streams << {StreamInfo.new(StreamKind::Data, col_id, db.size.to_u64), db}
           {ColumnEncoding.new(ColumnEncodingKind::DirectV2), stripe_stat, RowIndex.new(ri_entries), out_streams}
         when .float32?
-          arr = col.as(Columnar::Float32Array)
+          arr = col.as(Arrow::Float32Array)
           data_io = IO::Memory.new
           num_rgs.times do |rg|
             rg_start = rg * stride
@@ -575,7 +576,7 @@ module Querious
           out_streams << {StreamInfo.new(StreamKind::Data, col_id, db.size.to_u64), db}
           {ColumnEncoding.new(ColumnEncodingKind::Direct), stripe_stat, RowIndex.new(ri_entries), out_streams}
         when .float64?
-          arr = col.as(Columnar::Float64Array)
+          arr = col.as(Arrow::Float64Array)
           data_io = IO::Memory.new
           num_rgs.times do |rg|
             rg_start = rg * stride
@@ -622,8 +623,8 @@ module Querious
           out_streams << {StreamInfo.new(StreamKind::Data, col_id, db.size.to_u64), db}
           {ColumnEncoding.new(ColumnEncodingKind::Direct), stripe_stat, RowIndex.new(ri_entries), out_streams}
         when .timestamp?
-          arr = col.as(Columnar::Int64Array)
-          unit = dt.time_unit || Columnar::TimeUnit::Nanosecond
+          arr = col.as(Arrow::Int64Array)
+          unit = dt.time_unit || Arrow::TimeUnit::Nanosecond
           data_io = IO::Memory.new
           sec_io = IO::Memory.new
           num_rgs.times do |rg|
@@ -683,16 +684,16 @@ module Querious
           out_streams << {StreamInfo.new(StreamKind::Secondary, col_id, sb.size.to_u64), sb}
           {ColumnEncoding.new(ColumnEncodingKind::DirectV2), stripe_stat, RowIndex.new(ri_entries), out_streams}
         when .utf8_view?
-          encode_string_column(col.as(Columnar::Utf8ViewArray), col_id, n_rows, stride, num_rgs, present_bytes, present_positions)
+          encode_string_column(col.as(Arrow::Utf8ViewArray), col_id, n_rows, stride, num_rgs, present_bytes, present_positions)
         when .binary_view?
-          encode_binary_column(col.as(Columnar::BinaryViewArray), col_id, n_rows, stride, num_rgs, present_bytes, present_positions)
+          encode_binary_column(col.as(Arrow::BinaryViewArray), col_id, n_rows, stride, num_rgs, present_bytes, present_positions)
         else
           raise UnsupportedError.new("Unsupported ORC writer column type: #{dt}")
         end
       end
 
       private def encode_string_column(
-        arr : Columnar::Utf8ViewArray,
+        arr : Arrow::Utf8ViewArray,
         col_id : UInt32,
         n_rows : Int32,
         stride : Int32,
@@ -867,7 +868,7 @@ module Querious
       end
 
       private def encode_binary_column(
-        arr : Columnar::BinaryViewArray,
+        arr : Arrow::BinaryViewArray,
         col_id : UInt32,
         n_rows : Int32,
         stride : Int32,
@@ -1018,17 +1019,17 @@ module Querious
       end
 
       @[AlwaysInline]
-      private def extract_int64(col : Columnar::ColumnArray, idx : Int32) : Int64
+      private def extract_int64(col : Arrow::ColumnArray, idx : Int32) : Int64
         case col
-        when Columnar::Int16Array then col.raw_value(idx).to_i64
-        when Columnar::Int32Array then col.raw_value(idx).to_i64
-        when Columnar::Int64Array then col.raw_value(idx)
-        else                           raise UnsupportedError.new("Unexpected integer column class: #{col.class}")
+        when Arrow::Int16Array then col.raw_value(idx).to_i64
+        when Arrow::Int32Array then col.raw_value(idx).to_i64
+        when Arrow::Int64Array then col.raw_value(idx)
+        else                        raise UnsupportedError.new("Unexpected integer column class: #{col.class}")
         end
       end
 
       @[AlwaysInline]
-      private def to_unix_nanos(raw : Int64, unit : Columnar::TimeUnit) : Int64
+      private def to_unix_nanos(raw : Int64, unit : Arrow::TimeUnit) : Int64
         case unit
         when .second?      then raw * 1_000_000_000_i64
         when .millisecond? then raw * 1_000_000_i64

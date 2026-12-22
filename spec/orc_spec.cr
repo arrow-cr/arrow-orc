@@ -1,9 +1,9 @@
 require "./spec_helper"
 
-alias ORC = Querious::Orc
-alias C = Querious::Columnar
+alias ORC = Arrow::ORC
+alias C = Arrow
 
-describe Querious::Orc do
+describe Arrow::ORC do
   describe "Protobuf metadata & compression chunks" do
     it "round-trips PostScript, Footer, StripeFooter, ColumnStatistics, and RowIndex" do
       ps = ORC::PostScript.new(
@@ -44,7 +44,7 @@ describe Querious::Orc do
     end
 
     it "round-trips NONE, ZLIB, and SNAPPY compression chunks across multi-block payloads" do
-      payload = ("querious-orc-compression-test-0123456789-" * 200).to_slice
+      payload = ("arrow-orc-compression-test-0123456789-" * 200).to_slice
       [ORC::CompressionKind::None, ORC::CompressionKind::Zlib, ORC::CompressionKind::Snappy].each do |kind|
         comp = ORC::CompressionChunkCodec.compress_stream(payload, kind, block_size: 1024)
         unless kind.none?
@@ -282,11 +282,11 @@ describe Querious::Orc do
           # 2. Verify row-group pruning seeking directly into RG 1 (row 50, bit_offset = 2!)
           # id >= 55 && id < 100 -> keeps ONLY stripe 0, prunes RG 0 (0..49), reads ONLY RG 1 (50..99)!
           m = ORC::ReadMetrics.new
-          filters = [
-            Querious::ColumnExpr.new("id") >= 55_i64,
-            Querious::ColumnExpr.new("id") < 100_i64,
-          ] of Querious::LogicalExpr
-          pruned_batches = ORC::OrcReader.read_all(io, pool: pool, filters: filters, metrics: m, file_size: orc_bytes.size.to_i64)
+          predicates = [
+            ORC::ColumnPredicate.gte("id", 55_i64),
+            ORC::ColumnPredicate.lt("id", 100_i64),
+          ]
+          pruned_batches = ORC::OrcReader.read_all(io, pool: pool, predicates: predicates, metrics: m, file_size: orc_bytes.size.to_i64)
           begin
             m.stripes_read.should eq(1)
             m.stripes_pruned.should eq(3)
@@ -316,7 +316,7 @@ describe Querious::Orc do
     end
   end
 
-  describe "Stripe & Row-Group pruning, projection pushdown, and SQL via OrcTableProvider" do
+  describe "Stripe & Row-Group pruning, projection pushdown, and ObjectStore I/O" do
     it "prunes stripes and row groups on comparison, IS NULL, and IS NOT NULL predicates" do
       pool = C::MemoryPool.new
       begin
@@ -358,8 +358,8 @@ describe Querious::Orc do
 
         # 1. Stripe + row-group pruning: id >= 460 -> prunes 4 stripes AND 2 of 4 row groups in stripe 4!
         m1 = ORC::ReadMetrics.new
-        f1 = [Querious::ColumnExpr.new("id") >= 460_i64] of Querious::LogicalExpr
-        b1 = ORC::OrcReader.read_all(io, pool: pool, projection: [0, 2], filters: f1, metrics: m1, file_size: orc_bytes.size.to_i64)
+        f1 = [ORC::ColumnPredicate.gte("id", 460_i64)]
+        b1 = ORC::OrcReader.read_all(io, pool: pool, projection: [0, 2], predicates: f1, metrics: m1, file_size: orc_bytes.size.to_i64)
         begin
           m1.stripes_pruned.should eq(4)
           m1.stripes_read.should eq(1)
@@ -374,8 +374,8 @@ describe Querious::Orc do
 
         # 2. IS NULL pruning: stripes 0, 3, 4 have has_null=false -> 3 stripes pruned!
         m2 = ORC::ReadMetrics.new
-        f2 = [Querious::IsNullExpr.new(Querious::ColumnExpr.new("opt"), negated: false)] of Querious::LogicalExpr
-        b2 = ORC::OrcReader.read_all(io, pool: pool, filters: f2, metrics: m2, file_size: orc_bytes.size.to_i64)
+        f2 = [ORC::ColumnPredicate.is_null("opt")]
+        b2 = ORC::OrcReader.read_all(io, pool: pool, predicates: f2, metrics: m2, file_size: orc_bytes.size.to_i64)
         begin
           m2.stripes_pruned.should eq(3)
           m2.stripes_read.should eq(2)
@@ -385,8 +385,8 @@ describe Querious::Orc do
 
         # 3. IS NOT NULL pruning: stripe 1 has number_of_values=0 -> 1 stripe pruned!
         m3 = ORC::ReadMetrics.new
-        f3 = [Querious::IsNullExpr.new(Querious::ColumnExpr.new("opt"), negated: true)] of Querious::LogicalExpr
-        b3 = ORC::OrcReader.read_all(io, pool: pool, filters: f3, metrics: m3, file_size: orc_bytes.size.to_i64)
+        f3 = [ORC::ColumnPredicate.is_not_null("opt")]
+        b3 = ORC::OrcReader.read_all(io, pool: pool, predicates: f3, metrics: m3, file_size: orc_bytes.size.to_i64)
         begin
           m3.stripes_pruned.should eq(1)
           m3.stripes_read.should eq(4)
@@ -401,10 +401,10 @@ describe Querious::Orc do
       end
     end
 
-    it "executes end-to-end SQL queries via OrcTableProvider with stripe pruning and zero leaks" do
+    it "writes and reads ORC files via ObjectStore with RangeReadIO, stripe pruning, and zero leaks" do
       pool = C::MemoryPool.new
       begin
-        session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
+        store = ObjectStore::MemoryObjectStore.new
         schema = C::Schema.new([
           C::Field.new("id", C::DataType.int64, nullable: true),
           C::Field.new("dept", C::DataType.utf8_view, nullable: true),
@@ -419,37 +419,40 @@ describe Querious::Orc do
           C::Float64Array.from_values((0...n).map { |i| 50_000.0 + (i * 100).to_f64 }, pool: pool).as(C::ColumnArray),
         ])
 
-        src = session.register_batches("emp_src", schema, [batch])
         begin
           opts = ORC::WriterOptions.new(compression: ORC::CompressionKind::Zlib, stripe_rows: 100, row_index_stride: 25)
-          written = session.write_orc(session.table("emp_src"), "mem://employees.orc", opts)
+          written = ORC::OrcWriter.write_to_store(store, "employees.orc", [batch], schema, opts, pool)
           written.should eq(400_i64)
+        ensure
+          batch.release
+        end
 
-          tbl = session.register_orc("employees", "mem://employees.orc")
-          tbl.file_meta.stripe_count.should eq(4)
+        meta = ORC::OrcReader.read_file_meta(store, "employees.orc")
+        meta.stripe_count.should eq(4)
+        meta.num_rows.should eq(400_i64)
 
-          # Verify scan plan prunes 3 of 4 stripes for id >= 350
-          scan = tbl.scan([0, 2], [Querious::ColumnExpr.new("id") >= 350_i64] of Querious::LogicalExpr, nil).as(ORC::OrcScanExec)
-          scan.pruned_stripes.should eq(3)
-          scan.active_stripe_indices.should eq([3])
-
-          # Full SQL query with WHERE, GROUP BY, ORDER BY
-          res = session.collect(session.sql("SELECT dept, COUNT(*) AS cnt, SUM(salary) AS total FROM employees WHERE id >= 300 GROUP BY dept ORDER BY dept"))
+        m = ORC::ReadMetrics.new
+        io = ObjectStore::RangeReadIO.new(store, "employees.orc", size: meta.file_size)
+        begin
+          res = ORC::OrcReader.read_all(
+            io,
+            pool: pool,
+            projection: [0, 1, 2],
+            predicates: [ORC::ColumnPredicate.gte("id", 300_i64)],
+            metrics: m,
+            file_size: meta.file_size,
+          )
           begin
-            rows = [] of {String, Int64, Float64}
-            res.each do |rb|
-              rb.row_count.times do |r|
-                rows << {rb[0].as(C::Utf8ViewArray)[r].not_nil!, rb[1].as(C::Int64Array)[r].not_nil!, rb[2].as(C::Float64Array)[r].not_nil!}
-              end
-            end
-            rows.size.should eq(4)
-            rows.map(&.[0]).should eq(["design", "eng", "ops", "sales"])
-            rows.sum(&.[1]).should eq(100_i64)
+            m.stripes_pruned.should eq(3)
+            m.stripes_read.should eq(1)
+            res.sum(&.row_count).should eq(100)
+            res[0][0].as(C::Int64Array)[0].should eq(300_i64)
+            res[0][0].as(C::Int64Array)[99].should eq(399_i64)
           ensure
             res.each(&.release)
           end
         ensure
-          src.release
+          io.close
         end
 
         pool.used_bytes.should eq(0_i64)

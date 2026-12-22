@@ -1,6 +1,6 @@
-module Querious
-  module Orc
-    class Error < Exception
+module Arrow
+  module ORC
+    class Error < Arrow::Error
     end
 
     class FormatError < Error

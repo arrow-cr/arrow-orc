@@ -1,28 +1,9 @@
-# querious-orc
+# arrow-orc
 
-Pure-Crystal Apache ORC v0.12 binary columnar reader and writer for Querious.
+Pure-Crystal Apache ORC v0.12 reader and writer for Apache Arrow (`Arrow::ORC`):
 
-## Features
-
-- **Spec-compliant ORC v0.12 Protobuf format:** Self-contained protobuf wire codec for `PostScript` (with trailing `"ORC"` magic + postscript length byte), `Footer`, `FileMetadata` (`StripeStatistics`), `StripeInformation`, `StripeFooter`, `ColumnStatistics`, and per-row-group `RowIndex`.
-- **Compression chunks:** `NONE`, `ZLIB` (3-byte ORC chunk header + raw RFC 1951 deflate), and pure-Crystal `SNAPPY` (3-byte ORC chunk header + Snappy block).
-- **Column encodings:** `BooleanRle` (bit-packed + Byte RLE for `PRESENT` null bitmaps & `BOOLEAN` columns), `ByteRle`, `IntegerRleV1`, `IntegerRleV2` (`SHORT_REPEAT`, `DIRECT`, `PATCHED_BASE`, `DELTA`), IEEE-754 `Float32`/`Float64`, `Timestamp` (seconds + trailing-zero-encoded nanos), and automatic `DIRECT_V2` / `DICTIONARY_V2` strings.
-- **Stripe & Row-Group Pruning + Column Projection:** Uses `ObjectStore::RangeReadIO` to seek directly to footers and projected streams, pruning entire stripes and individual row groups on `=`, `<`, `<=`, `>`, `>=`, `IS NULL`, and `IS NOT NULL` predicates.
-- **Zero-leak `MemoryPool` & SQL integration:** `OrcTableProvider` integrates directly with `Querious::Session` (`Session#register_orc` and `Session#write_orc`).
-
-## Installation
-
-```yaml
-dependencies:
-  querious-orc:
-    github: querious-cr/orc
-    branch: main
-```
-
-## Testing & Benchmarking
-
-```bash
-crystal spec
-crystal spec -Dexecution_context
-crystal run --release -Dexecution_context bench/benchmark.cr
-```
+- `Arrow::ORC::PostScript`, `Footer`, `StripeFooter`, `ColumnStatistics`, `RowIndex`: Pure-Crystal ORC Protobuf wire codec
+- `Arrow::ORC::CompressionChunkCodec` & `SnappyCodec`: NONE, ZLIB, and pure-Crystal SNAPPY chunk streams
+- `Arrow::ORC::ByteRle`, `BooleanRle`, `IntegerRleV1`, `IntegerRleV2`, `TimestampCodec`: Full RLE v1 and v2 (SHORT_REPEAT, DIRECT, PATCHED_BASE, DELTA) codecs
+- `Arrow::ORC::OrcWriter` & `WriterOptions`: Multi-stripe writer with automatic `DICTIONARY_V2` / `DIRECT_V2` string encoding, `ROW_INDEX` statistics, and `ObjectStore` output
+- `Arrow::ORC::OrcReader`, `ColumnPredicate`, `StatisticsPruner`: Projection pushdown, stripe & row-group statistics pruning, `ROW_INDEX` seeking, and off-GC `Arrow::RecordBatch` decoding

@@ -1,27 +1,210 @@
-require "querious-columnar"
+require "arrow-array"
+require "arrow-select"
 require "object-store"
 require "./proto"
 require "./compression"
 require "./rle"
-require "./pruner"
 require "./writer"
 
-module Querious
-  module Orc
+module Arrow
+  module ORC
+    enum PredicateOp : UInt8
+      Eq
+      Lt
+      Lte
+      Gt
+      Gte
+      IsNull
+      IsNotNull
+    end
+
+    alias PredicateValue = Bool | Int64 | Float64 | String | Nil
+
+    # Pure Arrow/ORC column statistics predicate for stripe and row-group pruning.
+    struct ColumnPredicate
+      getter column : String
+      getter op : PredicateOp
+      getter value : PredicateValue
+
+      def initialize(@column : String, @op : PredicateOp, @value : PredicateValue = nil)
+      end
+
+      def self.eq(column : String, value : Bool | Int64 | Float64 | String) : ColumnPredicate
+        new(column, PredicateOp::Eq, value)
+      end
+
+      def self.lt(column : String, value : Int64 | Float64 | String) : ColumnPredicate
+        new(column, PredicateOp::Lt, value)
+      end
+
+      def self.lte(column : String, value : Int64 | Float64 | String) : ColumnPredicate
+        new(column, PredicateOp::Lte, value)
+      end
+
+      def self.gt(column : String, value : Int64 | Float64 | String) : ColumnPredicate
+        new(column, PredicateOp::Gt, value)
+      end
+
+      def self.gte(column : String, value : Int64 | Float64 | String) : ColumnPredicate
+        new(column, PredicateOp::Gte, value)
+      end
+
+      def self.is_null(column : String) : ColumnPredicate
+        new(column, PredicateOp::IsNull, nil)
+      end
+
+      def self.is_not_null(column : String) : ColumnPredicate
+        new(column, PredicateOp::IsNotNull, nil)
+      end
+    end
+
+    # Evaluates pure `ColumnPredicate`s against ORC `ColumnStatistics` to prune
+    # entire stripes AND individual row groups before reading data streams.
+    module StatisticsPruner
+      extend self
+
+      def can_prune_stripe?(
+        col_stats : Array(ColumnStatistics),
+        schema : Arrow::Schema,
+        predicates : Array(ColumnPredicate),
+      ) : Bool
+        predicates.any? { |p| predicate_prunes_by_lookup?(schema, p) { |col_idx| col_stats[col_idx + 1]? } }
+      end
+
+      def can_prune_row_group?(
+        rg_stats : Hash(Int32, ColumnStatistics),
+        schema : Arrow::Schema,
+        predicates : Array(ColumnPredicate),
+      ) : Bool
+        predicates.any? { |p| predicate_prunes_by_lookup?(schema, p) { |col_idx| rg_stats[col_idx]? } }
+      end
+
+      def filter_column_indices(schema : Arrow::Schema, predicates : Array(ColumnPredicate)) : Array(Int32)
+        indices = Set(Int32).new
+        predicates.each do |p|
+          if idx = schema.index_of?(p.column)
+            indices << idx
+          end
+        end
+        indices.to_a.sort!
+      end
+
+      private def predicate_prunes_by_lookup?(
+        schema : Arrow::Schema,
+        pred : ColumnPredicate,
+        &stats_for_col : Int32 -> ColumnStatistics?
+      ) : Bool
+        col_idx = schema.index_of?(pred.column)
+        return false unless col_idx
+        stats = yield col_idx
+        return false unless stats
+
+        case pred.op
+        when .is_null?
+          !stats.has_null?
+        when .is_not_null?
+          stats.number_of_values == 0_u64
+        else
+          val = pred.value
+          return false if val.nil?
+          return true if stats.number_of_values == 0_u64
+          dt = schema[col_idx].data_type
+          eval_comparison_prune?(stats, dt, val, pred.op)
+        end
+      end
+
+      private def eval_comparison_prune?(
+        stats : ColumnStatistics,
+        dt : Arrow::DataType,
+        val : Bool | Int64 | Float64 | String,
+        op : PredicateOp,
+      ) : Bool
+        case dt.kind
+        when .int8?, .int16?, .int32?, .int64?
+          is = stats.int_statistics
+          return false unless is && is.minimum && is.maximum
+          iv = case val
+               when Int64   then val
+               when Float64 then return false if val.nan? || !val.finite?; val.to_i64
+               else              return false
+               end
+          prune_range?(is.minimum.not_nil!, is.maximum.not_nil!, iv, op)
+        when .date32?
+          ds = stats.date_statistics
+          return false unless ds && ds.minimum && ds.maximum
+          return false unless val.is_a?(Int64)
+          prune_range?(ds.minimum.not_nil!.to_i64, ds.maximum.not_nil!.to_i64, val, op)
+        when .timestamp?
+          ts = stats.timestamp_statistics
+          return false unless ts && ts.minimum_utc && ts.maximum_utc
+          return false unless val.is_a?(Int64)
+          lit_ms = case dt.time_unit || Arrow::TimeUnit::Nanosecond
+                   when .second?      then val * 1_000_i64
+                   when .millisecond? then val
+                   when .microsecond? then val // 1_000_i64
+                   else                    val // 1_000_000_i64
+                   end
+          min_ms = ts.minimum_utc.not_nil! - 1_i64
+          max_ms = ts.maximum_utc.not_nil! + 1_i64
+          prune_range?(min_ms, max_ms, lit_ms, op)
+        when .float32?, .float64?
+          ds = stats.double_statistics
+          return false unless ds && ds.minimum && ds.maximum
+          min_v = ds.minimum.not_nil!
+          max_v = ds.maximum.not_nil!
+          return false if min_v.nan? || max_v.nan?
+          fv = case val
+               when Float64 then val
+               when Int64   then val.to_f64
+               else              return false
+               end
+          return false if fv.nan?
+          prune_range?(min_v, max_v, fv, op)
+        when .utf8_view?
+          ss = stats.string_statistics
+          return false unless ss && ss.minimum && ss.maximum
+          return false unless val.is_a?(String)
+          prune_range?(ss.minimum.not_nil!, ss.maximum.not_nil!, val, op)
+        when .boolean?
+          bs = stats.bucket_statistics
+          return false unless bs
+          return false unless val.is_a?(Bool)
+          tc = bs.true_count
+          nv = stats.number_of_values
+          min_b = tc == nv ? 1 : 0
+          max_b = tc > 0_u64 ? 1 : 0
+          prune_range?(min_b, max_b, val ? 1 : 0, op)
+        else
+          false
+        end
+      end
+
+      private def prune_range?(min_v, max_v, val, op : PredicateOp) : Bool
+        case op
+        when .eq?  then val < min_v || val > max_v
+        when .lt?  then min_v >= val
+        when .lte? then min_v > val
+        when .gt?  then max_v <= val
+        when .gte? then max_v < val
+        else            false
+        end
+      end
+    end
+
     # Parsed ORC file header/footer metadata (read via tail seek without downloading data stripes).
     class OrcFileMeta
       getter file_size : Int64
       getter postscript : PostScript
       getter footer : Footer
       getter metadata : FileMetadata?
-      getter schema : Columnar::Schema
+      getter schema : Arrow::Schema
 
       def initialize(
         @file_size : Int64,
         @postscript : PostScript,
         @footer : Footer,
         @metadata : FileMetadata?,
-        @schema : Columnar::Schema,
+        @schema : Arrow::Schema,
       )
       end
 
@@ -132,29 +315,29 @@ module Querious
       # stripe pruning, row-group pruning, projection pushdown, and `fetch` limit.
       def read_all(
         io : IO,
-        pool : Columnar::MemoryPool = Columnar::MemoryPool.default,
+        pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
         projection : Array(Int32)? = nil,
-        filters : Array(LogicalExpr) = [] of LogicalExpr,
+        predicates : Array(ColumnPredicate) = [] of ColumnPredicate,
         fetch : Int64? = nil,
         metrics : ReadMetrics? = nil,
         file_size : Int64? = nil,
-      ) : Array(Columnar::RecordBatch)
+      ) : Array(Arrow::RecordBatch)
         meta = read_file_meta(io, file_size)
-        batches = [] of Columnar::RecordBatch
+        batches = [] of Arrow::RecordBatch
         emitted = 0_i64
 
         begin
           meta.footer.stripes.each_index do |si|
             break if fetch && emitted >= fetch
 
-            if !filters.empty? && (fm = meta.metadata) && (ss = fm.stripe_stats[si]?)
-              if StatisticsPruner.can_prune_stripe?(ss.col_stats, meta.schema, filters)
+            if !predicates.empty? && (fm = meta.metadata) && (ss = fm.stripe_stats[si]?)
+              if StatisticsPruner.can_prune_stripe?(ss.col_stats, meta.schema, predicates)
                 metrics.try { |m| m.stripes_pruned += 1 }
                 next
               end
             end
 
-            batch = read_stripe(io, meta, si, projection, filters, pool, metrics)
+            batch = read_stripe(io, meta, si, projection, predicates, pool, metrics)
             next unless batch
 
             if fetch
@@ -183,10 +366,10 @@ module Querious
         meta : OrcFileMeta,
         stripe_idx : Int32,
         projection : Array(Int32)? = nil,
-        filters : Array(LogicalExpr) = [] of LogicalExpr,
-        pool : Columnar::MemoryPool = Columnar::MemoryPool.default,
+        predicates : Array(ColumnPredicate) = [] of ColumnPredicate,
+        pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
         metrics : ReadMetrics? = nil,
-      ) : Columnar::RecordBatch?
+      ) : Arrow::RecordBatch?
         stripe = meta.footer.stripes[stripe_idx]
         stripe_rows = stripe.number_of_rows.to_i32
         col_indices = projection || (0...meta.schema.size).to_a
@@ -207,7 +390,7 @@ module Querious
         # 1. Coalesced single-read fast path when scanning unfiltered full stripes
         stripe_buf : Bytes? = nil
         stripe_buf_base = 0_i64
-        sf_comp = if filters.empty? && projection.nil?
+        sf_comp = if predicates.empty? && projection.nil?
                     total_df = stripe.data_length.to_i64 + stripe.footer_length.to_i64
                     if total_df <= 64_i64 * 1024_i64 * 1024_i64
                       buf = read_stream_bytes(io, data_base, total_df.to_i32)
@@ -237,8 +420,8 @@ module Querious
         surviving_rgs = Array(Int32).new(num_rgs)
         pruned_rgs = 0
 
-        if !filters.empty?
-          filter_cols = StatisticsPruner.filter_column_indices(meta.schema, filters)
+        if !predicates.empty?
+          filter_cols = StatisticsPruner.filter_column_indices(meta.schema, predicates)
           filter_cols.each do |ci|
             col_id = (ci + 1).to_u32
             if loc = stream_locs[{col_id, StreamKind::RowIndex}]?
@@ -256,7 +439,7 @@ module Querious
                   rg_stats[ci] = st
                 end
               end
-              if !rg_stats.empty? && StatisticsPruner.can_prune_row_group?(rg_stats, meta.schema, filters)
+              if !rg_stats.empty? && StatisticsPruner.can_prune_row_group?(rg_stats, meta.schema, predicates)
                 pruned_rgs += 1
               else
                 surviving_rgs << rg
@@ -311,7 +494,7 @@ module Querious
                          end
 
         # 3. Decode ONLY projected columns
-        cols = Array(Columnar::ColumnArray).new(col_indices.size)
+        cols = Array(Arrow::ColumnArray).new(col_indices.size)
         begin
           if all_rgs_survive
             col_indices.each do |ci|
@@ -334,7 +517,7 @@ module Querious
               )
             end
           end
-          Columnar::RecordBatch.new(out_schema, cols, total_out_rows, nil)
+          Arrow::RecordBatch.new(out_schema, cols, total_out_rows, nil)
         rescue ex
           cols.each(&.release)
           raise ex
@@ -350,14 +533,14 @@ module Querious
         io : IO,
         comp : CompressionKind,
         col_id : UInt32,
-        dt : Columnar::DataType,
+        dt : Arrow::DataType,
         enc : ColumnEncoding,
         stream_locs : Hash({UInt32, StreamKind}, {Int64, Int32}),
         stripe_buf : Bytes?,
         stripe_buf_base : Int64,
         stripe_rows : Int32,
-        pool : Columnar::MemoryPool,
-      ) : Columnar::ColumnArray
+        pool : Arrow::MemoryPool,
+      ) : Arrow::ColumnArray
         present_loc = stream_locs[{col_id, StreamKind::Present}]?
         data_loc = stream_locs[{col_id, StreamKind::Data}]?
         length_loc = stream_locs[{col_id, StreamKind::Length}]?
@@ -365,7 +548,7 @@ module Querious
         sec_loc = stream_locs[{col_id, StreamKind::Secondary}]?
 
         # Decode PRESENT directly into Arrow LSB-first ValidityBitmap via bit-reversal LUT
-        validity : Columnar::ValidityBitmap? = nil
+        validity : Arrow::ValidityBitmap? = nil
         non_null = stripe_rows
         if ploc = present_loc
           p_comp = fetch_stream(io, ploc, stripe_buf, stripe_buf_base)
@@ -422,18 +605,18 @@ module Querious
         stripe_buf_base : Int64,
         stripe_rows : Int32,
         non_null : Int32,
-        validity : Columnar::ValidityBitmap?,
-        pool : Columnar::MemoryPool,
-      ) : Columnar::BooleanArray
+        validity : Arrow::ValidityBitmap?,
+        pool : Arrow::MemoryPool,
+      ) : Arrow::BooleanArray
         if validity.nil?
           d_comp = data_loc ? fetch_stream(io, data_loc, stripe_buf, stripe_buf_base) : Bytes.empty
           d_raw = CompressionChunkCodec.decompress_stream(d_comp, comp)
           val_bm, _ = BooleanRle.decode_to_validity_bitmap(d_raw, 0, 0, 0, stripe_rows, pool)
-          return Columnar::BooleanArray.new(val_bm, nil, stripe_rows)
+          return Arrow::BooleanArray.new(val_bm, nil, stripe_rows)
         end
 
-        words = Columnar::ValidityBitmap.words_for_bits(stripe_rows)
-        val_buf = Columnar::AlignedBuffer.allocate(words.to_i64 * 8_i64, pool: pool, zero: true)
+        words = Arrow::ValidityBitmap.words_for_bits(stripe_rows)
+        val_buf = Arrow::AlignedBuffer.allocate(words.to_i64 * 8_i64, pool: pool, zero: true)
         begin
           if non_null > 0 && (dloc = data_loc)
             d_comp = fetch_stream(io, dloc, stripe_buf, stripe_buf_base)
@@ -461,7 +644,7 @@ module Querious
               w += 1
             end
           end
-          Columnar::BooleanArray.new(Columnar::ValidityBitmap.new(val_buf, 0, stripe_rows), validity, stripe_rows)
+          Arrow::BooleanArray.new(Arrow::ValidityBitmap.new(val_buf, 0, stripe_rows), validity, stripe_rows)
         rescue ex
           val_buf.release
           raise ex
@@ -471,16 +654,16 @@ module Querious
       private def decode_int8_full(
         io : IO,
         comp : CompressionKind,
-        dt : Columnar::DataType,
+        dt : Arrow::DataType,
         data_loc : {Int64, Int32}?,
         stripe_buf : Bytes?,
         stripe_buf_base : Int64,
         stripe_rows : Int32,
         non_null : Int32,
-        validity : Columnar::ValidityBitmap?,
-        pool : Columnar::MemoryPool,
-      ) : Columnar::PrimitiveArray(Int8)
-        val_buf = Columnar::AlignedBuffer.allocate(stripe_rows.to_i64, pool: pool, zero: non_null == 0)
+        validity : Arrow::ValidityBitmap?,
+        pool : Arrow::MemoryPool,
+      ) : Arrow::PrimitiveArray(Int8)
+        val_buf = Arrow::AlignedBuffer.allocate(stripe_rows.to_i64, pool: pool, zero: non_null == 0)
         begin
           if non_null > 0 && (dloc = data_loc)
             d_comp = fetch_stream(io, dloc, stripe_buf, stripe_buf_base)
@@ -493,7 +676,7 @@ module Querious
               scatter_in_place(val_buf.as_ptr(Int8), stripe_rows, non_null, validity)
             end
           end
-          Columnar::PrimitiveArray(Int8).new(val_buf, stripe_rows, validity, dt)
+          Arrow::PrimitiveArray(Int8).new(val_buf, stripe_rows, validity, dt)
         rescue ex
           val_buf.release
           raise ex
@@ -504,17 +687,17 @@ module Querious
         type : T.class,
         io : IO,
         comp : CompressionKind,
-        dt : Columnar::DataType,
+        dt : Arrow::DataType,
         enc : ColumnEncoding,
         data_loc : {Int64, Int32}?,
         stripe_buf : Bytes?,
         stripe_buf_base : Int64,
         stripe_rows : Int32,
         non_null : Int32,
-        validity : Columnar::ValidityBitmap?,
-        pool : Columnar::MemoryPool,
-      ) : Columnar::PrimitiveArray(T) forall T
-        val_buf = Columnar::AlignedBuffer.allocate(stripe_rows.to_i64 * sizeof(T).to_i64, pool: pool, zero: non_null == 0)
+        validity : Arrow::ValidityBitmap?,
+        pool : Arrow::MemoryPool,
+      ) : Arrow::PrimitiveArray(T) forall T
+        val_buf = Arrow::AlignedBuffer.allocate(stripe_rows.to_i64 * sizeof(T).to_i64, pool: pool, zero: non_null == 0)
         begin
           if non_null > 0 && (dloc = data_loc)
             d_comp = fetch_stream(io, dloc, stripe_buf, stripe_buf_base)
@@ -528,7 +711,7 @@ module Querious
               scatter_in_place(val_ptr, stripe_rows, non_null, validity)
             end
           end
-          Columnar::PrimitiveArray(T).new(val_buf, stripe_rows, validity, dt)
+          Arrow::PrimitiveArray(T).new(val_buf, stripe_rows, validity, dt)
         rescue ex
           val_buf.release
           raise ex
@@ -539,15 +722,15 @@ module Querious
         type : T.class,
         io : IO,
         comp : CompressionKind,
-        dt : Columnar::DataType,
+        dt : Arrow::DataType,
         data_loc : {Int64, Int32}?,
         stripe_buf : Bytes?,
         stripe_buf_base : Int64,
         stripe_rows : Int32,
         non_null : Int32,
-        validity : Columnar::ValidityBitmap?,
-        pool : Columnar::MemoryPool,
-      ) : Columnar::PrimitiveArray(T) forall T
+        validity : Arrow::ValidityBitmap?,
+        pool : Arrow::MemoryPool,
+      ) : Arrow::PrimitiveArray(T) forall T
         if validity.nil?
           d_comp = data_loc ? fetch_stream(io, data_loc, stripe_buf, stripe_buf_base) : Bytes.empty
           val_buf, raw_len = CompressionChunkCodec.decompress_stream_to_aligned(d_comp, comp, pool)
@@ -555,10 +738,10 @@ module Querious
             val_buf.release
             raise FormatError.new("Truncated ORC float stream: got #{raw_len} bytes, need #{stripe_rows * sizeof(T)}")
           end
-          return Columnar::PrimitiveArray(T).new(val_buf, stripe_rows, nil, dt)
+          return Arrow::PrimitiveArray(T).new(val_buf, stripe_rows, nil, dt)
         end
 
-        val_buf = Columnar::AlignedBuffer.allocate(stripe_rows.to_i64 * sizeof(T).to_i64, pool: pool, zero: non_null == 0)
+        val_buf = Arrow::AlignedBuffer.allocate(stripe_rows.to_i64 * sizeof(T).to_i64, pool: pool, zero: non_null == 0)
         begin
           if non_null > 0 && (dloc = data_loc)
             d_comp = fetch_stream(io, dloc, stripe_buf, stripe_buf_base)
@@ -568,7 +751,7 @@ module Querious
             val_ptr = val_buf.as_ptr(T)
             scatter_from_src(val_ptr, src_ptr, stripe_rows, validity)
           end
-          Columnar::PrimitiveArray(T).new(val_buf, stripe_rows, validity, dt)
+          Arrow::PrimitiveArray(T).new(val_buf, stripe_rows, validity, dt)
         rescue ex
           val_buf.release
           raise ex
@@ -578,7 +761,7 @@ module Querious
       private def decode_timestamp_full(
         io : IO,
         comp : CompressionKind,
-        dt : Columnar::DataType,
+        dt : Arrow::DataType,
         enc : ColumnEncoding,
         data_loc : {Int64, Int32}?,
         sec_loc : {Int64, Int32}?,
@@ -586,11 +769,11 @@ module Querious
         stripe_buf_base : Int64,
         stripe_rows : Int32,
         non_null : Int32,
-        validity : Columnar::ValidityBitmap?,
-        pool : Columnar::MemoryPool,
-      ) : Columnar::PrimitiveArray(Int64)
-        unit = dt.time_unit || Columnar::TimeUnit::Nanosecond
-        val_buf = Columnar::AlignedBuffer.allocate(stripe_rows.to_i64 * 8_i64, pool: pool, zero: non_null == 0)
+        validity : Arrow::ValidityBitmap?,
+        pool : Arrow::MemoryPool,
+      ) : Arrow::PrimitiveArray(Int64)
+        unit = dt.time_unit || Arrow::TimeUnit::Nanosecond
+        val_buf = Arrow::AlignedBuffer.allocate(stripe_rows.to_i64 * 8_i64, pool: pool, zero: non_null == 0)
         begin
           if non_null > 0 && (dloc = data_loc) && (sloc = sec_loc)
             secs_raw = CompressionChunkCodec.decompress_stream(fetch_stream(io, dloc, stripe_buf, stripe_buf_base), comp)
@@ -616,7 +799,7 @@ module Querious
               scatter_in_place(val_ptr, stripe_rows, non_null, validity)
             end
           end
-          Columnar::PrimitiveArray(Int64).new(val_buf, stripe_rows, validity, dt)
+          Arrow::PrimitiveArray(Int64).new(val_buf, stripe_rows, validity, dt)
         rescue ex
           val_buf.release
           raise ex
@@ -634,12 +817,12 @@ module Querious
         stripe_buf_base : Int64,
         stripe_rows : Int32,
         non_null : Int32,
-        validity : Columnar::ValidityBitmap?,
-        pool : Columnar::MemoryPool,
-      ) : Columnar::Utf8ViewArray
+        validity : Arrow::ValidityBitmap?,
+        pool : Arrow::MemoryPool,
+      ) : Arrow::Utf8ViewArray
         dict_size = enc.dictionary_size.to_i32
-        dict_buf : Columnar::AlignedBuffer? = nil
-        dict_views = Slice(Columnar::StringView).new(dict_size, Columnar::StringView.new)
+        dict_buf : Arrow::AlignedBuffer? = nil
+        dict_views = Slice(Arrow::StringView).new(dict_size, Arrow::StringView.new)
         used_outline = false
 
         begin
@@ -659,18 +842,18 @@ module Querious
             i = 0
             while i < dict_size
               slen = dlp[i]
-              if slen <= Columnar::StringView::INLINE_MAX_LEN
-                dvp[i] = Columnar::StringView.make_inline(dp + byte_pos, slen)
+              if slen <= Arrow::StringView::INLINE_MAX_LEN
+                dvp[i] = Arrow::StringView.make_inline(dp + byte_pos, slen)
               else
                 used_outline = true
-                dvp[i] = Columnar::StringView.make_outline(dp + byte_pos, slen, 0, byte_pos)
+                dvp[i] = Arrow::StringView.make_outline(dp + byte_pos, slen, 0, byte_pos)
               end
               byte_pos += slen
               i += 1
             end
           end
 
-          views_buf = Columnar::AlignedBuffer.allocate(stripe_rows.to_i64 * sizeof(Columnar::StringView).to_i64, pool: pool, zero: non_null == 0)
+          views_buf = Arrow::AlignedBuffer.allocate(stripe_rows.to_i64 * sizeof(Arrow::StringView).to_i64, pool: pool, zero: non_null == 0)
           begin
             if non_null > 0 && (dloc = data_loc)
               idx_raw = CompressionChunkCodec.decompress_stream(fetch_stream(io, dloc, stripe_buf, stripe_buf_base), comp)
@@ -678,7 +861,7 @@ module Querious
               decode_ints_into(idx_raw, 0, 0, non_null, signed: false, enc: enc, dst: indices.to_unsafe)
               idx_p = indices.to_unsafe
               dvp = dict_views.to_unsafe
-              vp = views_buf.as_ptr(Columnar::StringView)
+              vp = views_buf.as_ptr(Arrow::StringView)
 
               if validity.nil?
                 i = 0
@@ -689,7 +872,7 @@ module Querious
               else
                 v_words = validity.buffer.as_ptr(UInt64)
                 n_words = stripe_rows >> 6
-                zero_view = Columnar::StringView.new
+                zero_view = Arrow::StringView.new
                 vi = 0
                 row = 0
                 w = 0
@@ -702,7 +885,7 @@ module Querious
                       row += 1
                     end
                   elsif word == 0_u64
-                    Intrinsics.memset((vp + row).as(Void*), 0_u8, (64 * sizeof(Columnar::StringView)).to_u64, false)
+                    Intrinsics.memset((vp + row).as(Void*), 0_u8, (64 * sizeof(Arrow::StringView)).to_u64, false)
                     row += 64
                   else
                     64.times do
@@ -742,9 +925,9 @@ module Querious
                             dict_buf = nil
                             db.release
                           end
-                          [] of Columnar::AlignedBuffer
+                          [] of Arrow::AlignedBuffer
                         end
-            Columnar::Utf8ViewArray.new(views_buf, data_bufs, stripe_rows, validity)
+            Arrow::Utf8ViewArray.new(views_buf, data_bufs, stripe_rows, validity)
           rescue ex
             views_buf.release
             raise ex
@@ -766,11 +949,11 @@ module Querious
         stripe_buf_base : Int64,
         stripe_rows : Int32,
         non_null : Int32,
-        validity : Columnar::ValidityBitmap?,
-        pool : Columnar::MemoryPool,
-      ) : Columnar::ColumnArray
-        data_buf : Columnar::AlignedBuffer? = nil
-        views_buf = Columnar::AlignedBuffer.allocate(stripe_rows.to_i64 * sizeof(Columnar::StringView).to_i64, pool: pool, zero: non_null == 0)
+        validity : Arrow::ValidityBitmap?,
+        pool : Arrow::MemoryPool,
+      ) : Arrow::ColumnArray
+        data_buf : Arrow::AlignedBuffer? = nil
+        views_buf = Arrow::AlignedBuffer.allocate(stripe_rows.to_i64 * sizeof(Arrow::StringView).to_i64, pool: pool, zero: non_null == 0)
         used_outline = false
 
         begin
@@ -784,18 +967,18 @@ module Querious
 
             dp = dbuf.data_ptr
             lp = lens.to_unsafe
-            vp = views_buf.as_ptr(Columnar::StringView)
+            vp = views_buf.as_ptr(Arrow::StringView)
             byte_pos = 0
 
             if validity.nil?
               i = 0
               while i < stripe_rows
                 slen = lp[i]
-                if slen <= Columnar::StringView::INLINE_MAX_LEN
-                  vp[i] = Columnar::StringView.make_inline(dp + byte_pos, slen)
+                if slen <= Arrow::StringView::INLINE_MAX_LEN
+                  vp[i] = Arrow::StringView.make_inline(dp + byte_pos, slen)
                 else
                   used_outline = true
-                  vp[i] = Columnar::StringView.make_outline(dp + byte_pos, slen, 0, byte_pos)
+                  vp[i] = Arrow::StringView.make_outline(dp + byte_pos, slen, 0, byte_pos)
                 end
                 byte_pos += slen
                 i += 1
@@ -803,7 +986,7 @@ module Querious
             else
               v_words = validity.buffer.as_ptr(UInt64)
               n_words = stripe_rows >> 6
-              zero_view = Columnar::StringView.new
+              zero_view = Arrow::StringView.new
               vi = 0
               row = 0
               w = 0
@@ -812,28 +995,28 @@ module Querious
                 if word == UInt64::MAX
                   64.times do
                     slen = lp[vi]
-                    if slen <= Columnar::StringView::INLINE_MAX_LEN
-                      vp[row] = Columnar::StringView.make_inline(dp + byte_pos, slen)
+                    if slen <= Arrow::StringView::INLINE_MAX_LEN
+                      vp[row] = Arrow::StringView.make_inline(dp + byte_pos, slen)
                     else
                       used_outline = true
-                      vp[row] = Columnar::StringView.make_outline(dp + byte_pos, slen, 0, byte_pos)
+                      vp[row] = Arrow::StringView.make_outline(dp + byte_pos, slen, 0, byte_pos)
                     end
                     byte_pos += slen
                     vi += 1
                     row += 1
                   end
                 elsif word == 0_u64
-                  Intrinsics.memset((vp + row).as(Void*), 0_u8, (64 * sizeof(Columnar::StringView)).to_u64, false)
+                  Intrinsics.memset((vp + row).as(Void*), 0_u8, (64 * sizeof(Arrow::StringView)).to_u64, false)
                   row += 64
                 else
                   64.times do
                     if (word & 1_u64) != 0_u64
                       slen = lp[vi]
-                      if slen <= Columnar::StringView::INLINE_MAX_LEN
-                        vp[row] = Columnar::StringView.make_inline(dp + byte_pos, slen)
+                      if slen <= Arrow::StringView::INLINE_MAX_LEN
+                        vp[row] = Arrow::StringView.make_inline(dp + byte_pos, slen)
                       else
                         used_outline = true
-                        vp[row] = Columnar::StringView.make_outline(dp + byte_pos, slen, 0, byte_pos)
+                        vp[row] = Arrow::StringView.make_outline(dp + byte_pos, slen, 0, byte_pos)
                       end
                       byte_pos += slen
                       vi += 1
@@ -851,11 +1034,11 @@ module Querious
                 while row < stripe_rows
                   if (word & 1_u64) != 0_u64
                     slen = lp[vi]
-                    if slen <= Columnar::StringView::INLINE_MAX_LEN
-                      vp[row] = Columnar::StringView.make_inline(dp + byte_pos, slen)
+                    if slen <= Arrow::StringView::INLINE_MAX_LEN
+                      vp[row] = Arrow::StringView.make_inline(dp + byte_pos, slen)
                     else
                       used_outline = true
-                      vp[row] = Columnar::StringView.make_outline(dp + byte_pos, slen, 0, byte_pos)
+                      vp[row] = Arrow::StringView.make_outline(dp + byte_pos, slen, 0, byte_pos)
                     end
                     byte_pos += slen
                     vi += 1
@@ -877,13 +1060,13 @@ module Querious
                           data_buf = nil
                           db.release
                         end
-                        [] of Columnar::AlignedBuffer
+                        [] of Arrow::AlignedBuffer
                       end
 
           if is_utf8
-            Columnar::Utf8ViewArray.new(views_buf, data_bufs, stripe_rows, validity)
+            Arrow::Utf8ViewArray.new(views_buf, data_bufs, stripe_rows, validity)
           else
-            Columnar::BinaryViewArray.new(views_buf, data_bufs, stripe_rows, validity)
+            Arrow::BinaryViewArray.new(views_buf, data_bufs, stripe_rows, validity)
           end
         rescue ex
           data_buf.try(&.release)
@@ -899,7 +1082,7 @@ module Querious
         val_ptr : Pointer(T),
         stripe_rows : Int32,
         non_null : Int32,
-        validity : Columnar::ValidityBitmap,
+        validity : Arrow::ValidityBitmap,
       ) : Nil forall T
         v_words = validity.buffer.as_ptr(UInt64)
         n_words = stripe_rows >> 6
@@ -951,7 +1134,7 @@ module Querious
         val_ptr : Pointer(T),
         src_ptr : Pointer(T),
         stripe_rows : Int32,
-        validity : Columnar::ValidityBitmap,
+        validity : Arrow::ValidityBitmap,
       ) : Nil forall T
         v_words = validity.buffer.as_ptr(UInt64)
         n_words = stripe_rows >> 6
@@ -1006,7 +1189,7 @@ module Querious
         io : IO,
         comp : CompressionKind,
         col_id : UInt32,
-        dt : Columnar::DataType,
+        dt : Arrow::DataType,
         enc : ColumnEncoding,
         stream_locs : Hash({UInt32, StreamKind}, {Int64, Int32}),
         ri : RowIndex?,
@@ -1015,8 +1198,8 @@ module Querious
         num_rgs : Int32,
         surviving_rgs : Array(Int32),
         total_out_rows : Int32,
-        pool : Columnar::MemoryPool,
-      ) : Columnar::ColumnArray
+        pool : Arrow::MemoryPool,
+      ) : Arrow::ColumnArray
         present_loc = stream_locs[{col_id, StreamKind::Present}]?
         data_loc = stream_locs[{col_id, StreamKind::Data}]?
         length_loc = stream_locs[{col_id, StreamKind::Length}]?
@@ -1083,7 +1266,7 @@ module Querious
 
         case dt.kind
         when .boolean?
-          builder = Columnar::BooleanArrayBuilder.new(total_out_rows, pool: pool)
+          builder = Arrow::BooleanArrayBuilder.new(total_out_rows, pool: pool)
           begin
             surviving_rgs.each do |rg|
               rg_len = rg_row_count(rg, stride, stripe_rows)
@@ -1112,7 +1295,7 @@ module Querious
             raise ex
           end
         when .int8?
-          builder = Columnar::PrimitiveArrayBuilder(Int8).new(total_out_rows, pool: pool)
+          builder = Arrow::PrimitiveArrayBuilder(Int8).new(total_out_rows, pool: pool)
           begin
             surviving_rgs.each do |rg|
               rg_len = rg_row_count(rg, stride, stripe_rows)
@@ -1149,7 +1332,7 @@ module Querious
         when .int64?
           decode_int_rgs(Int64, dt, enc, compressed, total_out_rows, surviving_rgs, stride, stripe_rows, num_rgs, ri_ref, present_slots, data_loc, decode_present_rg, read_stream_at, pool)
         when .float32?
-          builder = Columnar::PrimitiveArrayBuilder(Float32).new(total_out_rows, pool: pool)
+          builder = Arrow::PrimitiveArrayBuilder(Float32).new(total_out_rows, pool: pool)
           begin
             surviving_rgs.each do |rg|
               rg_len = rg_row_count(rg, stride, stripe_rows)
@@ -1174,7 +1357,7 @@ module Querious
             raise ex
           end
         when .float64?
-          builder = Columnar::PrimitiveArrayBuilder(Float64).new(total_out_rows, pool: pool)
+          builder = Arrow::PrimitiveArrayBuilder(Float64).new(total_out_rows, pool: pool)
           begin
             surviving_rgs.each do |rg|
               rg_len = rg_row_count(rg, stride, stripe_rows)
@@ -1199,9 +1382,9 @@ module Querious
             raise ex
           end
         when .timestamp?
-          unit = dt.time_unit || Columnar::TimeUnit::Nanosecond
+          unit = dt.time_unit || Arrow::TimeUnit::Nanosecond
           sec_slot = present_slots + (compressed ? 3 : 2)
-          builder = Columnar::PrimitiveArrayBuilder(Int64).new(total_out_rows, pool: pool, data_type: dt)
+          builder = Arrow::PrimitiveArrayBuilder(Int64).new(total_out_rows, pool: pool, data_type: dt)
           begin
             surviving_rgs.each do |rg|
               rg_len = rg_row_count(rg, stride, stripe_rows)
@@ -1237,7 +1420,7 @@ module Querious
             raise ex
           end
         when .utf8_view?
-          builder = Columnar::Utf8ViewArrayBuilder.new(total_out_rows, pool: pool)
+          builder = Arrow::Utf8ViewArrayBuilder.new(total_out_rows, pool: pool)
           begin
             if dict = dict_entries
               surviving_rgs.each do |rg|
@@ -1296,7 +1479,7 @@ module Querious
           end
         when .binary_view?
           len_slot = present_slots + (compressed ? 2 : 1)
-          builder = Columnar::BinaryViewArrayBuilder.new(total_out_rows, pool: pool)
+          builder = Arrow::BinaryViewArrayBuilder.new(total_out_rows, pool: pool)
           begin
             surviving_rgs.each do |rg|
               rg_len = rg_row_count(rg, stride, stripe_rows)
@@ -1336,7 +1519,7 @@ module Querious
 
       private def decode_int_rgs(
         type : T.class,
-        dt : Columnar::DataType,
+        dt : Arrow::DataType,
         enc : ColumnEncoding,
         compressed : Bool,
         total_out_rows : Int32,
@@ -1349,9 +1532,9 @@ module Querious
         data_loc : {Int64, Int32}?,
         decode_present_rg : Proc(Int32, Int32, {Bytes?, Int32}),
         read_stream_at : Proc(StreamKind, {Int64, Int32}?, StreamPos, StreamPos?, Bytes),
-        pool : Columnar::MemoryPool,
-      ) : Columnar::PrimitiveArray(T) forall T
-        builder = Columnar::PrimitiveArrayBuilder(T).new(total_out_rows, pool: pool, data_type: dt)
+        pool : Arrow::MemoryPool,
+      ) : Arrow::PrimitiveArray(T) forall T
+        builder = Arrow::PrimitiveArrayBuilder(T).new(total_out_rows, pool: pool, data_type: dt)
         begin
           surviving_rgs.each do |rg|
             rg_len = rg_row_count(rg, stride, stripe_rows)
@@ -1381,13 +1564,13 @@ module Querious
       end
 
       private def slice_surviving_rgs(
-        full_col : Columnar::ColumnArray,
+        full_col : Arrow::ColumnArray,
         surviving_rgs : Array(Int32),
         stride : Int32,
         stripe_rows : Int32,
-        pool : Columnar::MemoryPool,
-      ) : Columnar::ColumnArray
-        slices = Array(Columnar::ColumnArray).new(surviving_rgs.size)
+        pool : Arrow::MemoryPool,
+      ) : Arrow::ColumnArray
+        slices = Array(Arrow::ColumnArray).new(surviving_rgs.size)
         begin
           surviving_rgs.each do |rg|
             rg_start = rg * stride
@@ -1396,10 +1579,10 @@ module Querious
           end
           return slices[0].retain if slices.size == 1
           # Concatenate multiple non-contiguous slices via RecordBatch concat
-          tmp_schema = Columnar::Schema.new([Columnar::Field.new("c", full_col.data_type, nullable: true)])
-          tmp_batches = slices.map { |s| Columnar::RecordBatch.new(tmp_schema, [s.retain], s.length, nil) }
+          tmp_schema = Arrow::Schema.new([Arrow::Field.new("c", full_col.data_type, nullable: true)])
+          tmp_batches = slices.map { |s| Arrow::RecordBatch.new(tmp_schema, [s.retain], s.length, nil) }
           begin
-            merged = Columnar::Kernels.concat_batches(tmp_batches, tmp_schema, pool)
+            merged = Arrow::Kernels.concat_batches(tmp_batches, tmp_schema, pool)
             begin
               merged[0].retain
             ensure
@@ -1548,7 +1731,7 @@ module Querious
       end
 
       @[AlwaysInline]
-      private def from_unix_nanos(unix_ns : Int64, unit : Columnar::TimeUnit) : Int64
+      private def from_unix_nanos(unix_ns : Int64, unit : Arrow::TimeUnit) : Int64
         case unit
         when .second?      then unix_ns // 1_000_000_000_i64
         when .millisecond? then unix_ns // 1_000_000_i64
@@ -1557,24 +1740,24 @@ module Querious
         end
       end
 
-      private def build_empty_batch(schema : Columnar::Schema, pool : Columnar::MemoryPool) : Columnar::RecordBatch
-        cols = Array(Columnar::ColumnArray).new(schema.size)
+      private def build_empty_batch(schema : Arrow::Schema, pool : Arrow::MemoryPool) : Arrow::RecordBatch
+        cols = Array(Arrow::ColumnArray).new(schema.size)
         begin
           schema.fields.each do |f|
             cols << case f.data_type.kind
-            when .boolean?            then Columnar::BooleanArrayBuilder.new(0, pool: pool).finish.as(Columnar::ColumnArray)
-            when .int8?               then Columnar::PrimitiveArrayBuilder(Int8).new(0, pool: pool).finish.as(Columnar::ColumnArray)
-            when .int16?              then Columnar::PrimitiveArrayBuilder(Int16).new(0, pool: pool).finish.as(Columnar::ColumnArray)
-            when .int32?, .date32?    then Columnar::PrimitiveArrayBuilder(Int32).new(0, pool: pool, data_type: f.data_type).finish.as(Columnar::ColumnArray)
-            when .int64?, .timestamp? then Columnar::PrimitiveArrayBuilder(Int64).new(0, pool: pool, data_type: f.data_type).finish.as(Columnar::ColumnArray)
-            when .float32?            then Columnar::PrimitiveArrayBuilder(Float32).new(0, pool: pool).finish.as(Columnar::ColumnArray)
-            when .float64?            then Columnar::PrimitiveArrayBuilder(Float64).new(0, pool: pool).finish.as(Columnar::ColumnArray)
-            when .utf8_view?          then Columnar::Utf8ViewArrayBuilder.new(0, pool: pool).finish.as(Columnar::ColumnArray)
-            when .binary_view?        then Columnar::BinaryViewArrayBuilder.new(0, pool: pool).finish.as(Columnar::ColumnArray)
+            when .boolean?            then Arrow::BooleanArrayBuilder.new(0, pool: pool).finish.as(Arrow::ColumnArray)
+            when .int8?               then Arrow::PrimitiveArrayBuilder(Int8).new(0, pool: pool).finish.as(Arrow::ColumnArray)
+            when .int16?              then Arrow::PrimitiveArrayBuilder(Int16).new(0, pool: pool).finish.as(Arrow::ColumnArray)
+            when .int32?, .date32?    then Arrow::PrimitiveArrayBuilder(Int32).new(0, pool: pool, data_type: f.data_type).finish.as(Arrow::ColumnArray)
+            when .int64?, .timestamp? then Arrow::PrimitiveArrayBuilder(Int64).new(0, pool: pool, data_type: f.data_type).finish.as(Arrow::ColumnArray)
+            when .float32?            then Arrow::PrimitiveArrayBuilder(Float32).new(0, pool: pool).finish.as(Arrow::ColumnArray)
+            when .float64?            then Arrow::PrimitiveArrayBuilder(Float64).new(0, pool: pool).finish.as(Arrow::ColumnArray)
+            when .utf8_view?          then Arrow::Utf8ViewArrayBuilder.new(0, pool: pool).finish.as(Arrow::ColumnArray)
+            when .binary_view?        then Arrow::BinaryViewArrayBuilder.new(0, pool: pool).finish.as(Arrow::ColumnArray)
             else                           raise UnsupportedError.new("Unsupported ORC empty column type: #{f.data_type}")
             end
           end
-          Columnar::RecordBatch.new(schema, cols, 0, nil)
+          Arrow::RecordBatch.new(schema, cols, 0, nil)
         rescue ex
           cols.each(&.release)
           raise ex

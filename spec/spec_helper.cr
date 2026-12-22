@@ -1,2 +1,2 @@
 require "spec"
-require "../src/querious-orc"
+require "../src/arrow-orc"
