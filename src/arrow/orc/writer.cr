@@ -73,9 +73,7 @@ module Arrow
           name = root.field_names[idx]? || "col_#{idx}"
           orc_type = footer.types[col_id.to_i32]
           dt = orc_to_arrow_type(orc_type, unit_overrides[idx]?)
-          has_null = footer.statistics[col_id.to_i32]?.try(&.has_null?)
-          nullable = has_null.nil? ? true : true # ORC columns are nullable by default in schema
-          fields << Arrow::Field.new(name, dt, nullable: nullable)
+          fields << Arrow::Field.new(name, dt, nullable: true)
         end
         Arrow::Schema.new(fields)
       end
@@ -825,44 +823,6 @@ module Arrow
         end
       end
 
-      @[AlwaysInline]
-      private def hash_raw_bytes(ptr : Pointer(UInt8), len : Int32) : UInt64
-        h = 0xcbf29ce484222325_u64 ^ len.to_u64
-        i = 0
-        while i + 8 <= len
-          w = 0_u64
-          Intrinsics.memcpy(pointerof(w).as(Void*), (ptr + i).as(Void*), 8_u64, false)
-          h = (h ^ w) &* 0x100000001b3_u64
-          i += 8
-        end
-        if i + 4 <= len
-          w32 = 0_u32
-          Intrinsics.memcpy(pointerof(w32).as(Void*), (ptr + i).as(Void*), 4_u64, false)
-          h = (h ^ w32.to_u64) &* 0x100000001b3_u64
-          i += 4
-        end
-        while i < len
-          h = (h ^ ptr[i].to_u64) &* 0x100000001b3_u64
-          i += 1
-        end
-        h ^ (h >> 33)
-      end
-
-      @[AlwaysInline]
-      private def compare_raw_bytes(p1 : Pointer(UInt8), l1 : Int32, p2 : Pointer(UInt8), l2 : Int32) : Int32
-        min_len = l1 < l2 ? l1 : l2
-        if min_len > 0
-          b1 = p1[0]
-          b2 = p2[0]
-          return b1.to_i32 - b2.to_i32 if b1 != b2
-          if min_len > 1
-            c = Arrow::AlignedLibC.memcmp((p1 + 1).as(Void*), (p2 + 1).as(Void*), (min_len - 1).to_u64)
-            return c if c != 0
-          end
-        end
-        l1 <=> l2
-      end
-
       private def encode_string_column(
         arr : Arrow::Utf8ViewArray,
         col_id : UInt32,
@@ -934,7 +894,7 @@ module Arrow
                     end
               seen += 1
 
-              h = hash_raw_bytes(src, slen)
+              h = Arrow::BytesUtil.fast_hash_bytes(src, slen)
               slot = (h & mask.to_u64).to_i32
               found = -1
               dbuf = dict_data_raw.buffer
@@ -943,7 +903,7 @@ module Arrow
                 if e.id == -1
                   break
                 elsif e.hash == h && e.len == slen &&
-                      (slen == 0 || Arrow::AlignedLibC.memcmp((dbuf + e.offset).as(Void*), src.as(Void*), slen.to_u64) == 0)
+                      Arrow::BytesUtil.bytes_equal_fast?(dbuf + e.offset, src, slen)
                   found = e.id
                   break
                 end
@@ -999,9 +959,9 @@ module Arrow
                 dbuf2 = dict_data_raw.buffer
                 fp = dbuf2 + dict_offsets[found]
                 fl = dict_lens[found].to_i32
-                if compare_raw_bytes(fp, fl, dbuf2 + dict_offsets[rg_min_id], dict_lens[rg_min_id].to_i32) < 0
+                if Arrow::BytesUtil.compare_raw_bytes(fp, fl, dbuf2 + dict_offsets[rg_min_id], dict_lens[rg_min_id].to_i32) < 0
                   rg_min_id = found
-                elsif compare_raw_bytes(fp, fl, dbuf2 + dict_offsets[rg_max_id], dict_lens[rg_max_id].to_i32) > 0
+                elsif Arrow::BytesUtil.compare_raw_bytes(fp, fl, dbuf2 + dict_offsets[rg_max_id], dict_lens[rg_max_id].to_i32) > 0
                   rg_max_id = found
                 end
               end
@@ -1144,9 +1104,9 @@ module Arrow
                 min_ptr = src; min_len = slen
                 max_ptr = src; max_len = slen
                 has_val = true
-              elsif compare_raw_bytes(src, slen, min_ptr, min_len) < 0
+              elsif Arrow::BytesUtil.compare_raw_bytes(src, slen, min_ptr, min_len) < 0
                 min_ptr = src; min_len = slen
-              elsif compare_raw_bytes(src, slen, max_ptr, max_len) > 0
+              elsif Arrow::BytesUtil.compare_raw_bytes(src, slen, max_ptr, max_len) > 0
                 max_ptr = src; max_len = slen
               end
             end
@@ -1394,5 +1354,7 @@ module Arrow
         end
       end
     end
+
+    alias Writer = OrcWriter
   end
 end

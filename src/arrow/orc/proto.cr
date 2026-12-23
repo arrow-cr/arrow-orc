@@ -1,3 +1,5 @@
+require "protobuf"
+
 module Arrow
   module ORC
     class Error < Arrow::Error
@@ -58,177 +60,7 @@ module Arrow
       DictionaryV2 = 3
     end
 
-    # Lightweight self-contained Protobuf wire format encoder/decoder (wire types 0, 1, 2, 5).
-    module ProtoWire
-      extend self
-
-      WIRE_VARINT  = 0_u32
-      WIRE_FIXED64 = 1_u32
-      WIRE_LEN     = 2_u32
-      WIRE_FIXED32 = 5_u32
-
-      @[AlwaysInline]
-      def write_varint(io : IO, v : UInt64) : Nil
-        n = v
-        while n >= 0x80_u64
-          io.write_byte(((n & 0x7F_u64) | 0x80_u64).to_u8)
-          n >>= 7
-        end
-        io.write_byte(n.to_u8)
-      end
-
-      @[AlwaysInline]
-      def write_sint64(io : IO, v : Int64) : Nil
-        u = ((v.to_u64! << 1) ^ (v >> 63).to_u64!)
-        write_varint(io, u)
-      end
-
-      @[AlwaysInline]
-      def write_sint32(io : IO, v : Int32) : Nil
-        u = ((v.to_u32! << 1) ^ (v >> 31).to_u32!).to_u64
-        write_varint(io, u)
-      end
-
-      @[AlwaysInline]
-      def write_tag(io : IO, field_num : UInt32, wire_type : UInt32) : Nil
-        write_varint(io, ((field_num << 3) | wire_type).to_u64)
-      end
-
-      def write_uint64_field(io : IO, field_num : UInt32, v : UInt64) : Nil
-        write_tag(io, field_num, WIRE_VARINT)
-        write_varint(io, v)
-      end
-
-      def write_uint32_field(io : IO, field_num : UInt32, v : UInt32) : Nil
-        write_tag(io, field_num, WIRE_VARINT)
-        write_varint(io, v.to_u64)
-      end
-
-      def write_sint64_field(io : IO, field_num : UInt32, v : Int64) : Nil
-        write_tag(io, field_num, WIRE_VARINT)
-        write_sint64(io, v)
-      end
-
-      def write_sint32_field(io : IO, field_num : UInt32, v : Int32) : Nil
-        write_tag(io, field_num, WIRE_VARINT)
-        write_sint32(io, v)
-      end
-
-      def write_bool_field(io : IO, field_num : UInt32, v : Bool) : Nil
-        write_tag(io, field_num, WIRE_VARINT)
-        io.write_byte(v ? 1_u8 : 0_u8)
-      end
-
-      def write_double_field(io : IO, field_num : UInt32, v : Float64) : Nil
-        write_tag(io, field_num, WIRE_FIXED64)
-        io.write_bytes(v, IO::ByteFormat::LittleEndian)
-      end
-
-      def write_bytes_field(io : IO, field_num : UInt32, data : Bytes) : Nil
-        write_tag(io, field_num, WIRE_LEN)
-        write_varint(io, data.size.to_u64)
-        io.write(data) unless data.empty?
-      end
-
-      def write_string_field(io : IO, field_num : UInt32, str : String) : Nil
-        write_bytes_field(io, field_num, str.to_slice)
-      end
-
-      def write_packed_uint32_field(io : IO, field_num : UInt32, vals : Array(UInt32)) : Nil
-        return if vals.empty?
-        sub = IO::Memory.new(vals.size * 2)
-        vals.each { |v| write_varint(sub, v.to_u64) }
-        write_bytes_field(io, field_num, sub.to_slice)
-      end
-
-      def write_packed_uint64_field(io : IO, field_num : UInt32, vals : Array(UInt64)) : Nil
-        return if vals.empty?
-        sub = IO::Memory.new(vals.size * 2)
-        vals.each { |v| write_varint(sub, v) }
-        write_bytes_field(io, field_num, sub.to_slice)
-      end
-
-      struct Reader
-        @data : Bytes
-        @pos : Int32 = 0
-
-        def initialize(@data : Bytes)
-        end
-
-        def eof? : Bool
-          @pos >= @data.size
-        end
-
-        def read_varint : UInt64
-          res = 0_u64
-          shift = 0
-          loop do
-            raise FormatError.new("Unexpected EOF reading protobuf varint") if @pos >= @data.size
-            b = @data[@pos]
-            @pos += 1
-            res |= ((b & 0x7F_u8).to_u64 << shift)
-            return res if (b & 0x80_u8) == 0_u8
-            shift += 7
-            raise FormatError.new("Protobuf varint overflow") if shift >= 64
-          end
-        end
-
-        def read_sint64 : Int64
-          u = read_varint
-          ((u >> 1).to_i64!) ^ -((u & 1_u64).to_i64!)
-        end
-
-        def read_sint32 : Int32
-          u = read_varint.to_u32
-          ((u >> 1).to_i32!) ^ -((u & 1_u32).to_i32!)
-        end
-
-        def read_double : Float64
-          raise FormatError.new("Unexpected EOF reading protobuf fixed64") if @pos + 8 > @data.size
-          v = IO::ByteFormat::LittleEndian.decode(Float64, @data[@pos, 8])
-          @pos += 8
-          v
-        end
-
-        def read_bytes : Bytes
-          len = read_varint.to_i32
-          raise FormatError.new("Unexpected EOF reading protobuf bytes (#{len})") if len < 0 || @pos + len > @data.size
-          slice = @data[@pos, len]
-          @pos += len
-          slice
-        end
-
-        def read_string : String
-          String.new(read_bytes)
-        end
-
-        def read_tag : {UInt32, UInt32}
-          tag = read_varint
-          {(tag >> 3).to_u32, (tag & 0x07_u64).to_u32}
-        end
-
-        def skip_field(wire_type : UInt32) : Nil
-          case wire_type
-          when WIRE_VARINT
-            read_varint
-          when WIRE_FIXED64
-            raise FormatError.new("Unexpected EOF skipping fixed64") if @pos + 8 > @data.size
-            @pos += 8
-          when WIRE_LEN
-            len = read_varint.to_i32
-            raise FormatError.new("Unexpected EOF skipping len-delimited") if len < 0 || @pos + len > @data.size
-            @pos += len
-          when WIRE_FIXED32
-            raise FormatError.new("Unexpected EOF skipping fixed32") if @pos + 4 > @data.size
-            @pos += 4
-          else
-            raise FormatError.new("Unsupported protobuf wire type #{wire_type}")
-          end
-        end
-      end
-    end
-
-    # --- ORC v0.12 Protobuf Messages ---
+    # --- ORC v0.12 Protobuf Messages (proto2 over `Protobuf::SliceReader` & `Protobuf::FastWriter`) ---
 
     struct IntegerStatistics
       property minimum : Int64?
@@ -238,29 +70,41 @@ module Arrow
       def initialize(@minimum : Int64? = nil, @maximum : Int64? = nil, @sum : Int64? = nil)
       end
 
-      def encode : Bytes
-        io = IO::Memory.new(24)
-        ProtoWire.write_sint64_field(io, 1_u32, @minimum.not_nil!) unless @minimum.nil?
-        ProtoWire.write_sint64_field(io, 2_u32, @maximum.not_nil!) unless @maximum.nil?
-        ProtoWire.write_sint64_field(io, 3_u32, @sum.not_nil!) unless @sum.nil?
-        io.to_slice
+      def encode_to(w : Protobuf::FastWriterRef) : Nil
+        if v = @minimum
+          w.write_sint64_field(1, v, emit_default: true)
+        end
+        if v = @maximum
+          w.write_sint64_field(2, v, emit_default: true)
+        end
+        if v = @sum
+          w.write_sint64_field(3, v, emit_default: true)
+        end
       end
 
-      def self.decode(bytes : Bytes) : IntegerStatistics
-        r = ProtoWire::Reader.new(bytes)
+      def encode : Bytes
+        Protobuf.encode_fast { |w| encode_to(w) }
+      end
+
+      def self.decode(r : Protobuf::SliceReader) : IntegerStatistics
         min_v : Int64? = nil
         max_v : Int64? = nil
         sum_v : Int64? = nil
-        until r.eof?
-          fn, wt = r.read_tag
+        r.each_field do |fn, wt|
           case fn
-          when 1_u32 then min_v = r.read_sint64
-          when 2_u32 then max_v = r.read_sint64
-          when 3_u32 then sum_v = r.read_sint64
-          else            r.skip_field(wt)
+          when 1 then min_v = r.read_sint64
+          when 2 then max_v = r.read_sint64
+          when 3 then sum_v = r.read_sint64
+          else        r.skip_field(wt, fn)
           end
         end
         new(min_v, max_v, sum_v)
+      end
+
+      def self.decode(bytes : Bytes) : IntegerStatistics
+        decode(Protobuf::SliceReader.new(bytes))
+      rescue ex : Protobuf::Error
+        raise FormatError.new(ex.message)
       end
     end
 
@@ -272,29 +116,41 @@ module Arrow
       def initialize(@minimum : Float64? = nil, @maximum : Float64? = nil, @sum : Float64? = nil)
       end
 
-      def encode : Bytes
-        io = IO::Memory.new(32)
-        ProtoWire.write_double_field(io, 1_u32, @minimum.not_nil!) unless @minimum.nil?
-        ProtoWire.write_double_field(io, 2_u32, @maximum.not_nil!) unless @maximum.nil?
-        ProtoWire.write_double_field(io, 3_u32, @sum.not_nil!) unless @sum.nil?
-        io.to_slice
+      def encode_to(w : Protobuf::FastWriterRef) : Nil
+        if v = @minimum
+          w.write_double_field(1, v, emit_default: true)
+        end
+        if v = @maximum
+          w.write_double_field(2, v, emit_default: true)
+        end
+        if v = @sum
+          w.write_double_field(3, v, emit_default: true)
+        end
       end
 
-      def self.decode(bytes : Bytes) : DoubleStatistics
-        r = ProtoWire::Reader.new(bytes)
+      def encode : Bytes
+        Protobuf.encode_fast { |w| encode_to(w) }
+      end
+
+      def self.decode(r : Protobuf::SliceReader) : DoubleStatistics
         min_v : Float64? = nil
         max_v : Float64? = nil
         sum_v : Float64? = nil
-        until r.eof?
-          fn, wt = r.read_tag
+        r.each_field do |fn, wt|
           case fn
-          when 1_u32 then min_v = r.read_double
-          when 2_u32 then max_v = r.read_double
-          when 3_u32 then sum_v = r.read_double
-          else            r.skip_field(wt)
+          when 1 then min_v = r.read_double
+          when 2 then max_v = r.read_double
+          when 3 then sum_v = r.read_double
+          else        r.skip_field(wt, fn)
           end
         end
         new(min_v, max_v, sum_v)
+      end
+
+      def self.decode(bytes : Bytes) : DoubleStatistics
+        decode(Protobuf::SliceReader.new(bytes))
+      rescue ex : Protobuf::Error
+        raise FormatError.new(ex.message)
       end
     end
 
@@ -306,29 +162,41 @@ module Arrow
       def initialize(@minimum : String? = nil, @maximum : String? = nil, @sum : Int64? = nil)
       end
 
-      def encode : Bytes
-        io = IO::Memory.new(32)
-        ProtoWire.write_string_field(io, 1_u32, @minimum.not_nil!) unless @minimum.nil?
-        ProtoWire.write_string_field(io, 2_u32, @maximum.not_nil!) unless @maximum.nil?
-        ProtoWire.write_sint64_field(io, 3_u32, @sum.not_nil!) unless @sum.nil?
-        io.to_slice
+      def encode_to(w : Protobuf::FastWriterRef) : Nil
+        if v = @minimum
+          w.write_string_field(1, v, emit_empty: true)
+        end
+        if v = @maximum
+          w.write_string_field(2, v, emit_empty: true)
+        end
+        if v = @sum
+          w.write_sint64_field(3, v, emit_default: true)
+        end
       end
 
-      def self.decode(bytes : Bytes) : StringStatistics
-        r = ProtoWire::Reader.new(bytes)
+      def encode : Bytes
+        Protobuf.encode_fast { |w| encode_to(w) }
+      end
+
+      def self.decode(r : Protobuf::SliceReader) : StringStatistics
         min_v : String? = nil
         max_v : String? = nil
         sum_v : Int64? = nil
-        until r.eof?
-          fn, wt = r.read_tag
+        r.each_field do |fn, wt|
           case fn
-          when 1_u32 then min_v = r.read_string
-          when 2_u32 then max_v = r.read_string
-          when 3_u32 then sum_v = r.read_sint64
-          else            r.skip_field(wt)
+          when 1 then min_v = r.read_string
+          when 2 then max_v = r.read_string
+          when 3 then sum_v = r.read_sint64
+          else        r.skip_field(wt, fn)
           end
         end
         new(min_v, max_v, sum_v)
+      end
+
+      def self.decode(bytes : Bytes) : StringStatistics
+        decode(Protobuf::SliceReader.new(bytes))
+      rescue ex : Protobuf::Error
+        raise FormatError.new(ex.message)
       end
     end
 
@@ -342,31 +210,30 @@ module Arrow
         @count.first? || 0_u64
       end
 
-      def encode : Bytes
-        io = IO::Memory.new(16)
-        ProtoWire.write_packed_uint64_field(io, 1_u32, @count)
-        io.to_slice
+      def encode_to(w : Protobuf::FastWriterRef) : Nil
+        w.write_packed_uint64_field(1, @count)
       end
 
-      def self.decode(bytes : Bytes) : BucketStatistics
-        r = ProtoWire::Reader.new(bytes)
+      def encode : Bytes
+        Protobuf.encode_fast { |w| encode_to(w) }
+      end
+
+      def self.decode(r : Protobuf::SliceReader) : BucketStatistics
         counts = [] of UInt64
-        until r.eof?
-          fn, wt = r.read_tag
-          if fn == 1_u32
-            if wt == ProtoWire::WIRE_LEN
-              sub = ProtoWire::Reader.new(r.read_bytes)
-              until sub.eof?
-                counts << sub.read_varint
-              end
-            else
-              counts << r.read_varint
-            end
+        r.each_field do |fn, wt|
+          if fn == 1
+            r.read_packed_uint64s(wt, into: counts)
           else
-            r.skip_field(wt)
+            r.skip_field(wt, fn)
           end
         end
         new(counts)
+      end
+
+      def self.decode(bytes : Bytes) : BucketStatistics
+        decode(Protobuf::SliceReader.new(bytes))
+      rescue ex : Protobuf::Error
+        raise FormatError.new(ex.message)
       end
     end
 
@@ -377,26 +244,36 @@ module Arrow
       def initialize(@minimum : Int32? = nil, @maximum : Int32? = nil)
       end
 
-      def encode : Bytes
-        io = IO::Memory.new(16)
-        ProtoWire.write_sint32_field(io, 1_u32, @minimum.not_nil!) unless @minimum.nil?
-        ProtoWire.write_sint32_field(io, 2_u32, @maximum.not_nil!) unless @maximum.nil?
-        io.to_slice
+      def encode_to(w : Protobuf::FastWriterRef) : Nil
+        if v = @minimum
+          w.write_sint32_field(1, v, emit_default: true)
+        end
+        if v = @maximum
+          w.write_sint32_field(2, v, emit_default: true)
+        end
       end
 
-      def self.decode(bytes : Bytes) : DateStatistics
-        r = ProtoWire::Reader.new(bytes)
+      def encode : Bytes
+        Protobuf.encode_fast { |w| encode_to(w) }
+      end
+
+      def self.decode(r : Protobuf::SliceReader) : DateStatistics
         min_v : Int32? = nil
         max_v : Int32? = nil
-        until r.eof?
-          fn, wt = r.read_tag
+        r.each_field do |fn, wt|
           case fn
-          when 1_u32 then min_v = r.read_sint32
-          when 2_u32 then max_v = r.read_sint32
-          else            r.skip_field(wt)
+          when 1 then min_v = r.read_sint32
+          when 2 then max_v = r.read_sint32
+          else        r.skip_field(wt, fn)
           end
         end
         new(min_v, max_v)
+      end
+
+      def self.decode(bytes : Bytes) : DateStatistics
+        decode(Protobuf::SliceReader.new(bytes))
+      rescue ex : Protobuf::Error
+        raise FormatError.new(ex.message)
       end
     end
 
@@ -406,23 +283,31 @@ module Arrow
       def initialize(@sum : Int64? = nil)
       end
 
-      def encode : Bytes
-        io = IO::Memory.new(12)
-        ProtoWire.write_sint64_field(io, 1_u32, @sum.not_nil!) unless @sum.nil?
-        io.to_slice
+      def encode_to(w : Protobuf::FastWriterRef) : Nil
+        if v = @sum
+          w.write_sint64_field(1, v, emit_default: true)
+        end
       end
 
-      def self.decode(bytes : Bytes) : BinaryStatistics
-        r = ProtoWire::Reader.new(bytes)
+      def encode : Bytes
+        Protobuf.encode_fast { |w| encode_to(w) }
+      end
+
+      def self.decode(r : Protobuf::SliceReader) : BinaryStatistics
         sum_v : Int64? = nil
-        until r.eof?
-          fn, wt = r.read_tag
+        r.each_field do |fn, wt|
           case fn
-          when 1_u32 then sum_v = r.read_sint64
-          else            r.skip_field(wt)
+          when 1 then sum_v = r.read_sint64
+          else        r.skip_field(wt, fn)
           end
         end
         new(sum_v)
+      end
+
+      def self.decode(bytes : Bytes) : BinaryStatistics
+        decode(Protobuf::SliceReader.new(bytes))
+      rescue ex : Protobuf::Error
+        raise FormatError.new(ex.message)
       end
     end
 
@@ -440,34 +325,48 @@ module Arrow
       )
       end
 
-      def encode : Bytes
-        io = IO::Memory.new(32)
-        ProtoWire.write_sint64_field(io, 3_u32, @minimum_utc.not_nil!) unless @minimum_utc.nil?
-        ProtoWire.write_sint64_field(io, 4_u32, @maximum_utc.not_nil!) unless @maximum_utc.nil?
-        ProtoWire.write_uint32_field(io, 5_u32, @minimum_nanos.not_nil!.to_u32) unless @minimum_nanos.nil?
-        ProtoWire.write_uint32_field(io, 6_u32, @maximum_nanos.not_nil!.to_u32) unless @maximum_nanos.nil?
-        io.to_slice
+      def encode_to(w : Protobuf::FastWriterRef) : Nil
+        if v = @minimum_utc
+          w.write_sint64_field(3, v, emit_default: true)
+        end
+        if v = @maximum_utc
+          w.write_sint64_field(4, v, emit_default: true)
+        end
+        if v = @minimum_nanos
+          w.write_uint32_field(5, v.to_u32, emit_default: true)
+        end
+        if v = @maximum_nanos
+          w.write_uint32_field(6, v.to_u32, emit_default: true)
+        end
       end
 
-      def self.decode(bytes : Bytes) : TimestampStatistics
-        r = ProtoWire::Reader.new(bytes)
+      def encode : Bytes
+        Protobuf.encode_fast { |w| encode_to(w) }
+      end
+
+      def self.decode(r : Protobuf::SliceReader) : TimestampStatistics
         min_utc : Int64? = nil
         max_utc : Int64? = nil
         min_ns : Int32? = nil
         max_ns : Int32? = nil
-        until r.eof?
-          fn, wt = r.read_tag
+        r.each_field do |fn, wt|
           case fn
-          when 1_u32 then min_utc ||= r.read_sint64
-          when 2_u32 then max_utc ||= r.read_sint64
-          when 3_u32 then min_utc = r.read_sint64
-          when 4_u32 then max_utc = r.read_sint64
-          when 5_u32 then min_ns = r.read_varint.to_i32
-          when 6_u32 then max_ns = r.read_varint.to_i32
-          else            r.skip_field(wt)
+          when 1 then min_utc ||= r.read_sint64
+          when 2 then max_utc ||= r.read_sint64
+          when 3 then min_utc = r.read_sint64
+          when 4 then max_utc = r.read_sint64
+          when 5 then min_ns = r.read_uint32.to_i32
+          when 6 then max_ns = r.read_uint32.to_i32
+          else        r.skip_field(wt, fn)
           end
         end
         new(min_utc, max_utc, min_ns, max_ns)
+      end
+
+      def self.decode(bytes : Bytes) : TimestampStatistics
+        decode(Protobuf::SliceReader.new(bytes))
+      rescue ex : Protobuf::Error
+        raise FormatError.new(ex.message)
       end
     end
 
@@ -495,53 +394,59 @@ module Arrow
       )
       end
 
-      def encode : Bytes
-        io = IO::Memory.new(48)
-        ProtoWire.write_uint64_field(io, 1_u32, @number_of_values)
+      def encode_to(w : Protobuf::FastWriterRef) : Nil
+        w.write_uint64_field(1, @number_of_values, emit_default: true)
         if s = @int_statistics
-          ProtoWire.write_bytes_field(io, 2_u32, s.encode)
+          w.write_message(2) { |sw| s.encode_to(sw) }
         end
         if s = @double_statistics
-          ProtoWire.write_bytes_field(io, 3_u32, s.encode)
+          w.write_message(3) { |sw| s.encode_to(sw) }
         end
         if s = @string_statistics
-          ProtoWire.write_bytes_field(io, 4_u32, s.encode)
+          w.write_message(4) { |sw| s.encode_to(sw) }
         end
         if s = @bucket_statistics
-          ProtoWire.write_bytes_field(io, 5_u32, s.encode)
+          w.write_message(5) { |sw| s.encode_to(sw) }
         end
         if s = @date_statistics
-          ProtoWire.write_bytes_field(io, 7_u32, s.encode)
+          w.write_message(7) { |sw| s.encode_to(sw) }
         end
         if s = @binary_statistics
-          ProtoWire.write_bytes_field(io, 8_u32, s.encode)
+          w.write_message(8) { |sw| s.encode_to(sw) }
         end
         if s = @timestamp_statistics
-          ProtoWire.write_bytes_field(io, 9_u32, s.encode)
+          w.write_message(9) { |sw| s.encode_to(sw) }
         end
-        ProtoWire.write_bool_field(io, 10_u32, @has_null)
-        io.to_slice
+        w.write_bool_field(10, @has_null, emit_default: true)
       end
 
-      def self.decode(bytes : Bytes) : ColumnStatistics
-        r = ProtoWire::Reader.new(bytes)
+      def encode : Bytes
+        Protobuf.encode_fast { |w| encode_to(w) }
+      end
+
+      def self.decode(r : Protobuf::SliceReader) : ColumnStatistics
         cs = new
-        until r.eof?
-          fn, wt = r.read_tag
+        r.each_field do |fn, wt|
           case fn
-          when  1_u32 then cs.number_of_values = r.read_varint
-          when  2_u32 then cs.int_statistics = IntegerStatistics.decode(r.read_bytes)
-          when  3_u32 then cs.double_statistics = DoubleStatistics.decode(r.read_bytes)
-          when  4_u32 then cs.string_statistics = StringStatistics.decode(r.read_bytes)
-          when  5_u32 then cs.bucket_statistics = BucketStatistics.decode(r.read_bytes)
-          when  7_u32 then cs.date_statistics = DateStatistics.decode(r.read_bytes)
-          when  8_u32 then cs.binary_statistics = BinaryStatistics.decode(r.read_bytes)
-          when  9_u32 then cs.timestamp_statistics = TimestampStatistics.decode(r.read_bytes)
-          when 10_u32 then cs.has_null = r.read_varint != 0_u64
-          else             r.skip_field(wt)
+          when  1 then cs.number_of_values = r.read_uint64
+          when  2 then cs.int_statistics = IntegerStatistics.decode(r.read_sub_reader)
+          when  3 then cs.double_statistics = DoubleStatistics.decode(r.read_sub_reader)
+          when  4 then cs.string_statistics = StringStatistics.decode(r.read_sub_reader)
+          when  5 then cs.bucket_statistics = BucketStatistics.decode(r.read_sub_reader)
+          when  7 then cs.date_statistics = DateStatistics.decode(r.read_sub_reader)
+          when  8 then cs.binary_statistics = BinaryStatistics.decode(r.read_sub_reader)
+          when  9 then cs.timestamp_statistics = TimestampStatistics.decode(r.read_sub_reader)
+          when 10 then cs.has_null = r.read_bool
+          else         r.skip_field(wt, fn)
           end
         end
         cs
+      end
+
+      def self.decode(bytes : Bytes) : ColumnStatistics
+        decode(Protobuf::SliceReader.new(bytes))
+      rescue ex : Protobuf::Error
+        raise FormatError.new(ex.message)
       end
 
       def merge!(other : ColumnStatistics) : Nil
@@ -635,38 +540,34 @@ module Arrow
       def initialize(@positions : Array(UInt64) = [] of UInt64, @statistics : ColumnStatistics? = nil)
       end
 
-      def encode : Bytes
-        io = IO::Memory.new(32)
-        ProtoWire.write_packed_uint64_field(io, 1_u32, @positions)
+      def encode_to(w : Protobuf::FastWriterRef) : Nil
+        w.write_packed_uint64_field(1, @positions)
         if s = @statistics
-          ProtoWire.write_bytes_field(io, 2_u32, s.encode)
+          w.write_message(2) { |sw| s.encode_to(sw) }
         end
-        io.to_slice
       end
 
-      def self.decode(bytes : Bytes) : RowIndexEntry
-        r = ProtoWire::Reader.new(bytes)
+      def encode : Bytes
+        Protobuf.encode_fast { |w| encode_to(w) }
+      end
+
+      def self.decode(r : Protobuf::SliceReader) : RowIndexEntry
         positions = [] of UInt64
         stats : ColumnStatistics? = nil
-        until r.eof?
-          fn, wt = r.read_tag
+        r.each_field do |fn, wt|
           case fn
-          when 1_u32
-            if wt == ProtoWire::WIRE_LEN
-              sub = ProtoWire::Reader.new(r.read_bytes)
-              until sub.eof?
-                positions << sub.read_varint
-              end
-            else
-              positions << r.read_varint
-            end
-          when 2_u32
-            stats = ColumnStatistics.decode(r.read_bytes)
-          else
-            r.skip_field(wt)
+          when 1 then r.read_packed_uint64s(wt, into: positions)
+          when 2 then stats = ColumnStatistics.decode(r.read_sub_reader)
+          else        r.skip_field(wt, fn)
           end
         end
         new(positions, stats)
+      end
+
+      def self.decode(bytes : Bytes) : RowIndexEntry
+        decode(Protobuf::SliceReader.new(bytes))
+      rescue ex : Protobuf::Error
+        raise FormatError.new(ex.message)
       end
     end
 
@@ -676,25 +577,31 @@ module Arrow
       def initialize(@entries : Array(RowIndexEntry) = [] of RowIndexEntry)
       end
 
-      def encode : Bytes
-        io = IO::Memory.new(64)
+      def encode_to(w : Protobuf::FastWriterRef) : Nil
         @entries.each do |e|
-          ProtoWire.write_bytes_field(io, 1_u32, e.encode)
+          w.write_message(1) { |sw| e.encode_to(sw) }
         end
-        io.to_slice
       end
 
-      def self.decode(bytes : Bytes) : RowIndex
-        r = ProtoWire::Reader.new(bytes)
+      def encode : Bytes
+        Protobuf.encode_fast { |w| encode_to(w) }
+      end
+
+      def self.decode(r : Protobuf::SliceReader) : RowIndex
         entries = [] of RowIndexEntry
-        until r.eof?
-          fn, wt = r.read_tag
+        r.each_field do |fn, wt|
           case fn
-          when 1_u32 then entries << RowIndexEntry.decode(r.read_bytes)
-          else            r.skip_field(wt)
+          when 1 then entries << RowIndexEntry.decode(r.read_sub_reader)
+          else        r.skip_field(wt, fn)
           end
         end
         new(entries)
+      end
+
+      def self.decode(bytes : Bytes) : RowIndex
+        decode(Protobuf::SliceReader.new(bytes))
+      rescue ex : Protobuf::Error
+        raise FormatError.new(ex.message)
       end
     end
 
@@ -706,29 +613,35 @@ module Arrow
       def initialize(@kind : StreamKind, @column : UInt32, @length : UInt64)
       end
 
-      def encode : Bytes
-        io = IO::Memory.new(16)
-        ProtoWire.write_uint32_field(io, 1_u32, @kind.value)
-        ProtoWire.write_uint32_field(io, 2_u32, @column)
-        ProtoWire.write_uint64_field(io, 3_u32, @length)
-        io.to_slice
+      def encode_to(w : Protobuf::FastWriterRef) : Nil
+        w.write_uint32_field(1, @kind.value, emit_default: true)
+        w.write_uint32_field(2, @column, emit_default: true)
+        w.write_uint64_field(3, @length, emit_default: true)
       end
 
-      def self.decode(bytes : Bytes) : StreamInfo
-        r = ProtoWire::Reader.new(bytes)
+      def encode : Bytes
+        Protobuf.encode_fast { |w| encode_to(w) }
+      end
+
+      def self.decode(r : Protobuf::SliceReader) : StreamInfo
         kind = StreamKind::Present
         col = 0_u32
         len = 0_u64
-        until r.eof?
-          fn, wt = r.read_tag
+        r.each_field do |fn, wt|
           case fn
-          when 1_u32 then kind = StreamKind.from_value(r.read_varint.to_u32)
-          when 2_u32 then col = r.read_varint.to_u32
-          when 3_u32 then len = r.read_varint
-          else            r.skip_field(wt)
+          when 1 then kind = StreamKind.from_value(r.read_uint32)
+          when 2 then col = r.read_uint32
+          when 3 then len = r.read_uint64
+          else        r.skip_field(wt, fn)
           end
         end
         new(kind, col, len)
+      end
+
+      def self.decode(bytes : Bytes) : StreamInfo
+        decode(Protobuf::SliceReader.new(bytes))
+      rescue ex : Protobuf::Error
+        raise FormatError.new(ex.message)
       end
     end
 
@@ -739,26 +652,32 @@ module Arrow
       def initialize(@kind : ColumnEncodingKind = ColumnEncodingKind::DirectV2, @dictionary_size : UInt32 = 0_u32)
       end
 
-      def encode : Bytes
-        io = IO::Memory.new(12)
-        ProtoWire.write_uint32_field(io, 1_u32, @kind.value)
-        ProtoWire.write_uint32_field(io, 2_u32, @dictionary_size) if @dictionary_size > 0_u32
-        io.to_slice
+      def encode_to(w : Protobuf::FastWriterRef) : Nil
+        w.write_uint32_field(1, @kind.value, emit_default: true)
+        w.write_uint32_field(2, @dictionary_size) if @dictionary_size > 0_u32
       end
 
-      def self.decode(bytes : Bytes) : ColumnEncoding
-        r = ProtoWire::Reader.new(bytes)
+      def encode : Bytes
+        Protobuf.encode_fast { |w| encode_to(w) }
+      end
+
+      def self.decode(r : Protobuf::SliceReader) : ColumnEncoding
         kind = ColumnEncodingKind::Direct
         dict_size = 0_u32
-        until r.eof?
-          fn, wt = r.read_tag
+        r.each_field do |fn, wt|
           case fn
-          when 1_u32 then kind = ColumnEncodingKind.from_value(r.read_varint.to_u32)
-          when 2_u32 then dict_size = r.read_varint.to_u32
-          else            r.skip_field(wt)
+          when 1 then kind = ColumnEncodingKind.from_value(r.read_uint32)
+          when 2 then dict_size = r.read_uint32
+          else        r.skip_field(wt, fn)
           end
         end
         new(kind, dict_size)
+      end
+
+      def self.decode(bytes : Bytes) : ColumnEncoding
+        decode(Protobuf::SliceReader.new(bytes))
+      rescue ex : Protobuf::Error
+        raise FormatError.new(ex.message)
       end
     end
 
@@ -774,31 +693,37 @@ module Arrow
       )
       end
 
-      def encode : Bytes
-        io = IO::Memory.new(128)
-        @streams.each { |s| ProtoWire.write_bytes_field(io, 1_u32, s.encode) }
-        @columns.each { |c| ProtoWire.write_bytes_field(io, 2_u32, c.encode) }
+      def encode_to(w : Protobuf::FastWriterRef) : Nil
+        @streams.each { |s| w.write_message(1) { |sw| s.encode_to(sw) } }
+        @columns.each { |c| w.write_message(2) { |sw| c.encode_to(sw) } }
         if tz = @writer_timezone
-          ProtoWire.write_string_field(io, 3_u32, tz)
+          w.write_string_field(3, tz, emit_empty: true)
         end
-        io.to_slice
       end
 
-      def self.decode(bytes : Bytes) : StripeFooter
-        r = ProtoWire::Reader.new(bytes)
+      def encode : Bytes
+        Protobuf.encode_fast { |w| encode_to(w) }
+      end
+
+      def self.decode(r : Protobuf::SliceReader) : StripeFooter
         streams = [] of StreamInfo
         columns = [] of ColumnEncoding
         tz : String? = nil
-        until r.eof?
-          fn, wt = r.read_tag
+        r.each_field do |fn, wt|
           case fn
-          when 1_u32 then streams << StreamInfo.decode(r.read_bytes)
-          when 2_u32 then columns << ColumnEncoding.decode(r.read_bytes)
-          when 3_u32 then tz = r.read_string
-          else            r.skip_field(wt)
+          when 1 then streams << StreamInfo.decode(r.read_sub_reader)
+          when 2 then columns << ColumnEncoding.decode(r.read_sub_reader)
+          when 3 then tz = r.read_string
+          else        r.skip_field(wt, fn)
           end
         end
         new(streams, columns, tz)
+      end
+
+      def self.decode(bytes : Bytes) : StripeFooter
+        decode(Protobuf::SliceReader.new(bytes))
+      rescue ex : Protobuf::Error
+        raise FormatError.new(ex.message)
       end
     end
 
@@ -818,35 +743,41 @@ module Arrow
       )
       end
 
-      def encode : Bytes
-        io = IO::Memory.new(32)
-        ProtoWire.write_uint64_field(io, 1_u32, @offset)
-        ProtoWire.write_uint64_field(io, 2_u32, @index_length)
-        ProtoWire.write_uint64_field(io, 3_u32, @data_length)
-        ProtoWire.write_uint64_field(io, 4_u32, @footer_length)
-        ProtoWire.write_uint64_field(io, 5_u32, @number_of_rows)
-        io.to_slice
+      def encode_to(w : Protobuf::FastWriterRef) : Nil
+        w.write_uint64_field(1, @offset, emit_default: true)
+        w.write_uint64_field(2, @index_length, emit_default: true)
+        w.write_uint64_field(3, @data_length, emit_default: true)
+        w.write_uint64_field(4, @footer_length, emit_default: true)
+        w.write_uint64_field(5, @number_of_rows, emit_default: true)
       end
 
-      def self.decode(bytes : Bytes) : StripeInformation
-        r = ProtoWire::Reader.new(bytes)
+      def encode : Bytes
+        Protobuf.encode_fast { |w| encode_to(w) }
+      end
+
+      def self.decode(r : Protobuf::SliceReader) : StripeInformation
         offset = 0_u64
         index_len = 0_u64
         data_len = 0_u64
         footer_len = 0_u64
         rows = 0_u64
-        until r.eof?
-          fn, wt = r.read_tag
+        r.each_field do |fn, wt|
           case fn
-          when 1_u32 then offset = r.read_varint
-          when 2_u32 then index_len = r.read_varint
-          when 3_u32 then data_len = r.read_varint
-          when 4_u32 then footer_len = r.read_varint
-          when 5_u32 then rows = r.read_varint
-          else            r.skip_field(wt)
+          when 1 then offset = r.read_uint64
+          when 2 then index_len = r.read_uint64
+          when 3 then data_len = r.read_uint64
+          when 4 then footer_len = r.read_uint64
+          when 5 then rows = r.read_uint64
+          else        r.skip_field(wt, fn)
           end
         end
         new(offset, index_len, data_len, footer_len, rows)
+      end
+
+      def self.decode(bytes : Bytes) : StripeInformation
+        decode(Protobuf::SliceReader.new(bytes))
+      rescue ex : Protobuf::Error
+        raise FormatError.new(ex.message)
       end
     end
 
@@ -868,46 +799,50 @@ module Arrow
       )
       end
 
-      def encode : Bytes
-        io = IO::Memory.new(32)
-        ProtoWire.write_uint32_field(io, 1_u32, @kind.value)
-        ProtoWire.write_packed_uint32_field(io, 2_u32, @subtypes)
-        @field_names.each { |n| ProtoWire.write_string_field(io, 3_u32, n) }
-        ProtoWire.write_uint32_field(io, 4_u32, @maximum_length.not_nil!) unless @maximum_length.nil?
-        ProtoWire.write_uint32_field(io, 5_u32, @precision.not_nil!) unless @precision.nil?
-        ProtoWire.write_uint32_field(io, 6_u32, @scale.not_nil!) unless @scale.nil?
-        io.to_slice
+      def encode_to(w : Protobuf::FastWriterRef) : Nil
+        w.write_uint32_field(1, @kind.value, emit_default: true)
+        w.write_packed_uint32_field(2, @subtypes)
+        @field_names.each { |n| w.write_string_field(3, n, emit_empty: true) }
+        if v = @maximum_length
+          w.write_uint32_field(4, v, emit_default: true)
+        end
+        if v = @precision
+          w.write_uint32_field(5, v, emit_default: true)
+        end
+        if v = @scale
+          w.write_uint32_field(6, v, emit_default: true)
+        end
       end
 
-      def self.decode(bytes : Bytes) : OrcType
-        r = ProtoWire::Reader.new(bytes)
+      def encode : Bytes
+        Protobuf.encode_fast { |w| encode_to(w) }
+      end
+
+      def self.decode(r : Protobuf::SliceReader) : OrcType
         kind = TypeKind::Struct
         subtypes = [] of UInt32
         field_names = [] of String
         max_len : UInt32? = nil
         prec : UInt32? = nil
         sc : UInt32? = nil
-        until r.eof?
-          fn, wt = r.read_tag
+        r.each_field do |fn, wt|
           case fn
-          when 1_u32 then kind = TypeKind.from_value(r.read_varint.to_u32)
-          when 2_u32
-            if wt == ProtoWire::WIRE_LEN
-              sub = ProtoWire::Reader.new(r.read_bytes)
-              until sub.eof?
-                subtypes << sub.read_varint.to_u32
-              end
-            else
-              subtypes << r.read_varint.to_u32
-            end
-          when 3_u32 then field_names << r.read_string
-          when 4_u32 then max_len = r.read_varint.to_u32
-          when 5_u32 then prec = r.read_varint.to_u32
-          when 6_u32 then sc = r.read_varint.to_u32
-          else            r.skip_field(wt)
+          when 1 then kind = TypeKind.from_value(r.read_uint32)
+          when 2 then r.read_packed_uint32s(wt, into: subtypes)
+          when 3 then field_names << r.read_string
+          when 4 then max_len = r.read_uint32
+          when 5 then prec = r.read_uint32
+          when 6 then sc = r.read_uint32
+          else        r.skip_field(wt, fn)
           end
         end
         new(kind, subtypes, field_names, max_len, prec, sc)
+      end
+
+      def self.decode(bytes : Bytes) : OrcType
+        decode(Protobuf::SliceReader.new(bytes))
+      rescue ex : Protobuf::Error
+        raise FormatError.new(ex.message)
       end
     end
 
@@ -917,23 +852,29 @@ module Arrow
       def initialize(@col_stats : Array(ColumnStatistics) = [] of ColumnStatistics)
       end
 
-      def encode : Bytes
-        io = IO::Memory.new(128)
-        @col_stats.each { |cs| ProtoWire.write_bytes_field(io, 1_u32, cs.encode) }
-        io.to_slice
+      def encode_to(w : Protobuf::FastWriterRef) : Nil
+        @col_stats.each { |cs| w.write_message(1) { |sw| cs.encode_to(sw) } }
       end
 
-      def self.decode(bytes : Bytes) : StripeStatistics
-        r = ProtoWire::Reader.new(bytes)
+      def encode : Bytes
+        Protobuf.encode_fast { |w| encode_to(w) }
+      end
+
+      def self.decode(r : Protobuf::SliceReader) : StripeStatistics
         stats = [] of ColumnStatistics
-        until r.eof?
-          fn, wt = r.read_tag
+        r.each_field do |fn, wt|
           case fn
-          when 1_u32 then stats << ColumnStatistics.decode(r.read_bytes)
-          else            r.skip_field(wt)
+          when 1 then stats << ColumnStatistics.decode(r.read_sub_reader)
+          else        r.skip_field(wt, fn)
           end
         end
         new(stats)
+      end
+
+      def self.decode(bytes : Bytes) : StripeStatistics
+        decode(Protobuf::SliceReader.new(bytes))
+      rescue ex : Protobuf::Error
+        raise FormatError.new(ex.message)
       end
     end
 
@@ -943,23 +884,29 @@ module Arrow
       def initialize(@stripe_stats : Array(StripeStatistics) = [] of StripeStatistics)
       end
 
-      def encode : Bytes
-        io = IO::Memory.new(128)
-        @stripe_stats.each { |ss| ProtoWire.write_bytes_field(io, 1_u32, ss.encode) }
-        io.to_slice
+      def encode_to(w : Protobuf::FastWriterRef) : Nil
+        @stripe_stats.each { |ss| w.write_message(1) { |sw| ss.encode_to(sw) } }
       end
 
-      def self.decode(bytes : Bytes) : FileMetadata
-        r = ProtoWire::Reader.new(bytes)
+      def encode : Bytes
+        Protobuf.encode_fast { |w| encode_to(w) }
+      end
+
+      def self.decode(r : Protobuf::SliceReader) : FileMetadata
         stats = [] of StripeStatistics
-        until r.eof?
-          fn, wt = r.read_tag
+        r.each_field do |fn, wt|
           case fn
-          when 1_u32 then stats << StripeStatistics.decode(r.read_bytes)
-          else            r.skip_field(wt)
+          when 1 then stats << StripeStatistics.decode(r.read_sub_reader)
+          else        r.skip_field(wt, fn)
           end
         end
         new(stats)
+      end
+
+      def self.decode(bytes : Bytes) : FileMetadata
+        decode(Protobuf::SliceReader.new(bytes))
+      rescue ex : Protobuf::Error
+        raise FormatError.new(ex.message)
       end
     end
 
@@ -985,26 +932,27 @@ module Arrow
       )
       end
 
-      def encode : Bytes
-        io = IO::Memory.new(256)
-        ProtoWire.write_uint64_field(io, 1_u32, @header_length)
-        ProtoWire.write_uint64_field(io, 2_u32, @content_length)
-        @stripes.each { |s| ProtoWire.write_bytes_field(io, 3_u32, s.encode) }
-        @types.each { |t| ProtoWire.write_bytes_field(io, 4_u32, t.encode) }
+      def encode_to(w : Protobuf::FastWriterRef) : Nil
+        w.write_uint64_field(1, @header_length, emit_default: true)
+        w.write_uint64_field(2, @content_length, emit_default: true)
+        @stripes.each { |s| w.write_message(3) { |sw| s.encode_to(sw) } }
+        @types.each { |t| w.write_message(4) { |sw| t.encode_to(sw) } }
         @metadata.each do |k, v|
-          item = IO::Memory.new(k.bytesize + v.size + 8)
-          ProtoWire.write_string_field(item, 1_u32, k)
-          ProtoWire.write_bytes_field(item, 2_u32, v)
-          ProtoWire.write_bytes_field(io, 5_u32, item.to_slice)
+          w.write_message(5) do |sw|
+            sw.write_string_field(1, k, emit_empty: true)
+            sw.write_bytes_field(2, v, emit_empty: true)
+          end
         end
-        ProtoWire.write_uint64_field(io, 6_u32, @number_of_rows)
-        @statistics.each { |cs| ProtoWire.write_bytes_field(io, 7_u32, cs.encode) }
-        ProtoWire.write_uint32_field(io, 8_u32, @row_index_stride)
-        io.to_slice
+        w.write_uint64_field(6, @number_of_rows, emit_default: true)
+        @statistics.each { |cs| w.write_message(7) { |sw| cs.encode_to(sw) } }
+        w.write_uint32_field(8, @row_index_stride, emit_default: true)
       end
 
-      def self.decode(bytes : Bytes) : Footer
-        r = ProtoWire::Reader.new(bytes)
+      def encode : Bytes
+        Protobuf.encode_fast { |w| encode_to(w) }
+      end
+
+      def self.decode(r : Protobuf::SliceReader) : Footer
         header_len = 3_u64
         content_len = 0_u64
         stripes = [] of StripeInformation
@@ -1013,33 +961,37 @@ module Arrow
         rows = 0_u64
         stats = [] of ColumnStatistics
         stride = 10_000_u32
-        until r.eof?
-          fn, wt = r.read_tag
+        r.each_field do |fn, wt|
           case fn
-          when 1_u32 then header_len = r.read_varint
-          when 2_u32 then content_len = r.read_varint
-          when 3_u32 then stripes << StripeInformation.decode(r.read_bytes)
-          when 4_u32 then types << OrcType.decode(r.read_bytes)
-          when 5_u32
-            sub = ProtoWire::Reader.new(r.read_bytes)
+          when 1 then header_len = r.read_uint64
+          when 2 then content_len = r.read_uint64
+          when 3 then stripes << StripeInformation.decode(r.read_sub_reader)
+          when 4 then types << OrcType.decode(r.read_sub_reader)
+          when 5
+            sub = r.read_sub_reader
             k = ""
             v = Bytes.empty
-            until sub.eof?
-              sfn, swt = sub.read_tag
+            sub.each_field do |sfn, swt|
               case sfn
-              when 1_u32 then k = sub.read_string
-              when 2_u32 then v = sub.read_bytes.dup
-              else            sub.skip_field(swt)
+              when 1 then k = sub.read_string
+              when 2 then v = sub.read_bytes
+              else        sub.skip_field(swt, sfn)
               end
             end
             meta[k] = v
-          when 6_u32 then rows = r.read_varint
-          when 7_u32 then stats << ColumnStatistics.decode(r.read_bytes)
-          when 8_u32 then stride = r.read_varint.to_u32
-          else            r.skip_field(wt)
+          when 6 then rows = r.read_uint64
+          when 7 then stats << ColumnStatistics.decode(r.read_sub_reader)
+          when 8 then stride = r.read_uint32
+          else        r.skip_field(wt, fn)
           end
         end
         new(header_len, content_len, stripes, types, meta, rows, stats, stride)
+      end
+
+      def self.decode(bytes : Bytes) : Footer
+        decode(Protobuf::SliceReader.new(bytes))
+      rescue ex : Protobuf::Error
+        raise FormatError.new(ex.message)
       end
     end
 
@@ -1063,20 +1015,21 @@ module Arrow
       )
       end
 
-      def encode : Bytes
-        io = IO::Memory.new(64)
-        ProtoWire.write_uint64_field(io, 1_u32, @footer_length)
-        ProtoWire.write_uint32_field(io, 2_u32, @compression.value)
-        ProtoWire.write_uint64_field(io, 3_u32, @compression_block_size)
-        ProtoWire.write_packed_uint32_field(io, 4_u32, @version)
-        ProtoWire.write_uint64_field(io, 5_u32, @metadata_length) if @metadata_length > 0_u64
-        ProtoWire.write_uint32_field(io, 6_u32, @writer_version)
-        ProtoWire.write_string_field(io, 8000_u32, @magic)
-        io.to_slice
+      def encode_to(w : Protobuf::FastWriterRef) : Nil
+        w.write_uint64_field(1, @footer_length, emit_default: true)
+        w.write_uint32_field(2, @compression.value, emit_default: true)
+        w.write_uint64_field(3, @compression_block_size, emit_default: true)
+        w.write_packed_uint32_field(4, @version)
+        w.write_uint64_field(5, @metadata_length) if @metadata_length > 0_u64
+        w.write_uint32_field(6, @writer_version, emit_default: true)
+        w.write_string_field(8000, @magic, emit_empty: true)
       end
 
-      def self.decode(bytes : Bytes) : PostScript
-        r = ProtoWire::Reader.new(bytes)
+      def encode : Bytes
+        Protobuf.encode_fast { |w| encode_to(w) }
+      end
+
+      def self.decode(r : Protobuf::SliceReader) : PostScript
         footer_len = 0_u64
         comp = CompressionKind::None
         block_size = 262_144_u64
@@ -1084,31 +1037,28 @@ module Arrow
         meta_len = 0_u64
         writer_ver = 0_u32
         magic = ""
-        until r.eof?
-          fn, wt = r.read_tag
+        r.each_field do |fn, wt|
           case fn
-          when 1_u32 then footer_len = r.read_varint
-          when 2_u32 then comp = CompressionKind.from_value(r.read_varint.to_u32)
-          when 3_u32 then block_size = r.read_varint
-          when 4_u32
-            if wt == ProtoWire::WIRE_LEN
-              sub = ProtoWire::Reader.new(r.read_bytes)
-              until sub.eof?
-                version << sub.read_varint.to_u32
-              end
-            else
-              version << r.read_varint.to_u32
-            end
-          when    5_u32 then meta_len = r.read_varint
-          when    6_u32 then writer_ver = r.read_varint.to_u32
-          when 8000_u32 then magic = r.read_string
-          else               r.skip_field(wt)
+          when    1 then footer_len = r.read_uint64
+          when    2 then comp = CompressionKind.from_value(r.read_uint32)
+          when    3 then block_size = r.read_uint64
+          when    4 then r.read_packed_uint32s(wt, into: version)
+          when    5 then meta_len = r.read_uint64
+          when    6 then writer_ver = r.read_uint32
+          when 8000 then magic = r.read_string
+          else           r.skip_field(wt, fn)
           end
         end
         unless magic == "ORC"
           raise FormatError.new("Invalid ORC PostScript magic: expected \"ORC\", got #{magic.inspect}")
         end
         new(footer_len, comp, block_size, version, meta_len, writer_ver, magic)
+      end
+
+      def self.decode(bytes : Bytes) : PostScript
+        decode(Protobuf::SliceReader.new(bytes))
+      rescue ex : Protobuf::Error
+        raise FormatError.new(ex.message)
       end
     end
   end

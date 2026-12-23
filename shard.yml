@@ -32,8 +32,8 @@ dependencies:
   snappy:
     github: compress-cr/snappy
     branch: main
-  deflate:
-    github: compress-cr/deflate
+  protobuf:
+    github: Qard/protobuf.cr
     branch: main
 
 crystal: '>= 1.22.0'

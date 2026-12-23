@@ -10,44 +10,6 @@ require "./rle"
 require "./writer"
 
 module Arrow
-  module Stats
-    # Extend `Arrow::Stats::ReadMetrics` with ORC stripe-level atomic counters so
-    # `Arrow::ORC::ReadMetrics` aliases `Arrow::Stats::ReadMetrics` seamlessly
-    # while tracking both stripe and row-group pruning.
-    class ReadMetrics
-      @stripes_read = Atomic(Int64).new(0_i64)
-      @stripes_pruned = Atomic(Int64).new(0_i64)
-
-      def stripes_read : Int64
-        @stripes_read.get(:relaxed)
-      end
-
-      def stripes_pruned : Int64
-        @stripes_pruned.get(:relaxed)
-      end
-
-      def record_stripes_read(count : Int = 1) : Nil
-        @stripes_read.add(count.to_i64, :relaxed)
-      end
-
-      def record_stripes_pruned(count : Int = 1) : Nil
-        @stripes_pruned.add(count.to_i64, :relaxed)
-      end
-
-      def merge(other : ReadMetrics) : Nil
-        previous_def
-        @stripes_read.add(other.stripes_read, :relaxed)
-        @stripes_pruned.add(other.stripes_pruned, :relaxed)
-      end
-
-      def reset : Nil
-        previous_def
-        @stripes_read.set(0_i64, :relaxed)
-        @stripes_pruned.set(0_i64, :relaxed)
-      end
-    end
-  end
-
   module ORC
     alias PredicateOp = Arrow::PredicateOp
     alias PredicateValue = Arrow::PredicateValue
@@ -229,7 +191,7 @@ module Arrow
     module OrcReader
       extend self
 
-      TAIL_READ_SIZE = 16_384_i64
+      TAIL_READ_SIZE = 16_384
 
       # Parsed Apache ORC v1 RowIndexEntry position for a single stream.
       private struct StreamPos
@@ -249,16 +211,17 @@ module Arrow
 
       # Reads PostScript, Footer, and FileMetadata via a single tail read whenever possible.
       def read_file_meta(io : IO, file_size : Int64? = nil) : OrcFileMeta
-        total_size = file_size || determine_size(io)
+        tail, tail_start, total_size = if fs = file_size
+                                         raise FormatError.new("ORC file too small (#{fs} bytes)") if fs < 5_i64
+                                         tlen = Math.min(fs, TAIL_READ_SIZE.to_i64).to_i32
+                                         tstart = fs - tlen.to_i64
+                                         {Arrow::File::IOUtils.read_range(io, tstart, tlen), tstart, fs}
+                                       else
+                                         Arrow::File::IOUtils.read_tail(io, TAIL_READ_SIZE)
+                                       end
         raise FormatError.new("ORC file too small (#{total_size} bytes)") if total_size < 5_i64
 
-        # Single tail read covering PostScript + Footer + FileMetadata for typical ORC files
-        tail_len = Math.min(total_size, TAIL_READ_SIZE).to_i32
-        tail_start = total_size - tail_len.to_i64
-        io.seek(tail_start, IO::Seek::Set)
-        tail = Bytes.new(tail_len)
-        io.read_fully(tail)
-
+        tail_len = tail.size
         ps_len = tail[tail_len - 1].to_i64
         raise FormatError.new("Invalid ORC PostScript length #{ps_len} for file size #{total_size}") if ps_len <= 0 || ps_len + 1_i64 > total_size
 
@@ -266,7 +229,7 @@ module Arrow
         ps_bytes = if ps_offset >= tail_start
                      tail[(ps_offset - tail_start).to_i32, ps_len.to_i32]
                    else
-                     read_stream_bytes(io, ps_offset, ps_len.to_i32)
+                     Arrow::File::IOUtils.read_range(io, ps_offset, ps_len.to_i32)
                    end
         ps = PostScript.decode(ps_bytes)
 
@@ -281,7 +244,7 @@ module Arrow
                       elsif footer_offset >= tail_start
                         tail[(footer_offset - tail_start).to_i32, footer_len.to_i32]
                       else
-                        read_stream_bytes(io, footer_offset, footer_len.to_i32)
+                        Arrow::File::IOUtils.read_range(io, footer_offset, footer_len.to_i32)
                       end
         footer_raw = CompressionChunkCodec.decompress_stream(footer_comp, ps.compression)
         footer = Footer.decode(footer_raw)
@@ -291,7 +254,7 @@ module Arrow
           meta_comp = if meta_offset >= tail_start
                         tail[(meta_offset - tail_start).to_i32, meta_len.to_i32]
                       else
-                        read_stream_bytes(io, meta_offset, meta_len.to_i32)
+                        Arrow::File::IOUtils.read_range(io, meta_offset, meta_len.to_i32)
                       end
           meta_raw = CompressionChunkCodec.decompress_stream(meta_comp, ps.compression)
           file_meta = FileMetadata.decode(meta_raw)
@@ -322,45 +285,20 @@ module Arrow
         file_size : Int64? = nil,
       ) : Array(Arrow::RecordBatch)
         meta = read_file_meta(io, file_size)
-        batches = [] of Arrow::RecordBatch
-        emitted = 0_i64
-
+        out_schema = projection ? meta.schema.project(projection) : meta.schema
+        options = Arrow::File::ReadOptions.new(
+          projection: projection,
+          predicates: predicates,
+          limit: fetch,
+          pool: pool,
+          metrics: metrics,
+        )
+        inner = OrcBatchStream.new(io, meta, out_schema, options)
+        stream = Arrow::File::LimitedBatchStream.new(inner, limit: fetch, metrics: metrics)
         begin
-          meta.footer.stripes.each_index do |si|
-            break if fetch && emitted >= fetch
-
-            if !predicates.empty?
-              if (fm = meta.metadata) && (ss = fm.stripe_stats[si]?)
-                if StatisticsPruner.can_prune_stripe?(ss.col_stats, meta.schema, predicates)
-                  metrics.try(&.record_stripes_pruned)
-                  next
-                end
-              elsif predicates.any?(&.kind.always_false?)
-                metrics.try(&.record_stripes_pruned)
-                next
-              end
-            end
-
-            batch = read_stripe(io, meta, si, projection, predicates, pool, metrics)
-            next unless batch
-
-            if fetch
-              rem = (fetch - emitted).to_i32
-              if batch.row_count > rem
-                sliced = batch.slice(0, rem)
-                batch.release
-                batch = sliced
-              end
-            end
-
-            emitted += batch.row_count.to_i64
-            metrics.try(&.record_rows_read(batch.row_count))
-            batches << batch
-          end
-          batches
-        rescue ex
-          batches.each(&.release)
-          raise ex
+          stream.collect_batches
+        ensure
+          stream.close
         end
       end
 
@@ -381,7 +319,7 @@ module Arrow
         out_schema = projection ? meta.schema.project(col_indices) : meta.schema
 
         if stripe_rows == 0
-          return build_empty_batch(out_schema, pool)
+          return Arrow::RecordBatch.empty(out_schema, pool)
         end
 
         comp = meta.postscript.compression
@@ -674,9 +612,8 @@ module Arrow
             if validity.nil?
               ByteRle.decode_into(d_raw, 0, 0, stripe_rows, val_buf.data_ptr)
             else
-              tail_off = stripe_rows - non_null
-              ByteRle.decode_into(d_raw, 0, 0, non_null, val_buf.data_ptr + tail_off)
-              scatter_in_place(val_buf.as_ptr(Int8), stripe_rows, non_null, validity)
+              ByteRle.decode_into(d_raw, 0, 0, non_null, val_buf.data_ptr)
+              validity.scatter_dense_in_place(val_buf.as_ptr(Int8), stripe_rows, non_null)
             end
           end
           Arrow::PrimitiveArray(Int8).new(val_buf, stripe_rows, validity, dt)
@@ -709,9 +646,8 @@ module Arrow
             if validity.nil?
               decode_ints_into(d_raw, 0, 0, stripe_rows, signed: true, enc: enc, dst: val_ptr)
             else
-              tail_off = stripe_rows - non_null
-              decode_ints_into(d_raw, 0, 0, non_null, signed: true, enc: enc, dst: val_ptr + tail_off)
-              scatter_in_place(val_ptr, stripe_rows, non_null, validity)
+              decode_ints_into(d_raw, 0, 0, non_null, signed: true, enc: enc, dst: val_ptr)
+              validity.scatter_dense_in_place(val_ptr, stripe_rows, non_null)
             end
           end
           Arrow::PrimitiveArray(T).new(val_buf, stripe_rows, validity, dt)
@@ -752,7 +688,7 @@ module Arrow
             raise FormatError.new("Truncated ORC float stream: got #{d_raw.size} bytes, need #{non_null * sizeof(T)}") if d_raw.size < non_null * sizeof(T)
             src_ptr = d_raw.to_unsafe.as(Pointer(T))
             val_ptr = val_buf.as_ptr(T)
-            scatter_from_src(val_ptr, src_ptr, stripe_rows, validity)
+            validity.scatter_dense_from(val_ptr, src_ptr, stripe_rows)
           end
           Arrow::PrimitiveArray(T).new(val_buf, stripe_rows, validity, dt)
         rescue ex
@@ -783,9 +719,7 @@ module Arrow
             nanos_raw = CompressionChunkCodec.decompress_stream(fetch_stream(io, sloc, stripe_buf, stripe_buf_base), comp)
 
             val_ptr = val_buf.as_ptr(Int64)
-            tail_off = stripe_rows - non_null
-            secs_ptr = val_ptr + tail_off
-            decode_ints_into(secs_raw, 0, 0, non_null, signed: true, enc: enc, dst: secs_ptr)
+            decode_ints_into(secs_raw, 0, 0, non_null, signed: true, enc: enc, dst: val_ptr)
             nanos_buf = Slice(Int64).new(non_null)
             decode_ints_into(nanos_raw, 0, 0, non_null, signed: false, enc: enc, dst: nanos_buf.to_unsafe)
             np = nanos_buf.to_unsafe
@@ -793,13 +727,13 @@ module Arrow
             k = 0
             while k < non_null
               ns = TimestampCodec.decode_nanos(np[k])
-              unix_ns = TimestampCodec.combine_to_unix_nanos(secs_ptr[k], ns)
-              secs_ptr[k] = from_unix_nanos(unix_ns, unit)
+              unix_ns = TimestampCodec.combine_to_unix_nanos(val_ptr[k], ns)
+              val_ptr[k] = from_unix_nanos(unix_ns, unit)
               k += 1
             end
 
             if validity
-              scatter_in_place(val_ptr, stripe_rows, non_null, validity)
+              validity.scatter_dense_in_place(val_ptr, stripe_rows, non_null)
             end
           end
           Arrow::PrimitiveArray(Int64).new(val_buf, stripe_rows, validity, dt)
@@ -873,50 +807,7 @@ module Arrow
                   i += 1
                 end
               else
-                v_words = validity.buffer.as_ptr(UInt64)
-                n_words = stripe_rows >> 6
-                zero_view = Arrow::StringView.new
-                vi = 0
-                row = 0
-                w = 0
-                while w < n_words
-                  word = v_words[w]
-                  if word == UInt64::MAX
-                    64.times do
-                      vp[row] = dvp[idx_p[vi]]
-                      vi += 1
-                      row += 1
-                    end
-                  elsif word == 0_u64
-                    Intrinsics.memset((vp + row).as(Void*), 0_u8, (64 * sizeof(Arrow::StringView)).to_u64, false)
-                    row += 64
-                  else
-                    64.times do
-                      if (word & 1_u64) != 0_u64
-                        vp[row] = dvp[idx_p[vi]]
-                        vi += 1
-                      else
-                        vp[row] = zero_view
-                      end
-                      word >>= 1
-                      row += 1
-                    end
-                  end
-                  w += 1
-                end
-                if row < stripe_rows
-                  word = v_words[n_words]
-                  while row < stripe_rows
-                    if (word & 1_u64) != 0_u64
-                      vp[row] = dvp[idx_p[vi]]
-                      vi += 1
-                    else
-                      vp[row] = zero_view
-                    end
-                    word >>= 1
-                    row += 1
-                  end
-                end
+                validity.gather_with_validity(vp, dvp, idx_p, stripe_rows, Arrow::StringView.new)
               end
             end
 
@@ -1075,110 +966,6 @@ module Arrow
           data_buf.try(&.release)
           views_buf.release
           raise ex
-        end
-      end
-
-      # Word-wise in-place scatter from dense tail `val_ptr[stripe_rows - non_null ... stripe_rows]`
-      # to sparse `val_ptr[0...stripe_rows]` guided by LSB-first `validity`.
-      @[AlwaysInline]
-      private def scatter_in_place(
-        val_ptr : Pointer(T),
-        stripe_rows : Int32,
-        non_null : Int32,
-        validity : Arrow::ValidityBitmap,
-      ) : Nil forall T
-        v_words = validity.buffer.as_ptr(UInt64)
-        n_words = stripe_rows >> 6
-        src = stripe_rows - non_null
-        row = 0
-        w = 0
-        while w < n_words
-          word = v_words[w]
-          if word == UInt64::MAX
-            if row != src
-              Intrinsics.memmove((val_ptr + row).as(Void*), (val_ptr + src).as(Void*), (64 * sizeof(T)).to_u64, false)
-            end
-            src += 64
-            row += 64
-          elsif word == 0_u64
-            Intrinsics.memset((val_ptr + row).as(Void*), 0_u8, (64 * sizeof(T)).to_u64, false)
-            row += 64
-          else
-            64.times do
-              if (word & 1_u64) != 0_u64
-                val_ptr[row] = val_ptr[src]
-                src += 1
-              else
-                val_ptr[row] = T.zero
-              end
-              word >>= 1
-              row += 1
-            end
-          end
-          w += 1
-        end
-        if row < stripe_rows
-          word = v_words[n_words]
-          while row < stripe_rows
-            if (word & 1_u64) != 0_u64
-              val_ptr[row] = val_ptr[src]
-              src += 1
-            else
-              val_ptr[row] = T.zero
-            end
-            word >>= 1
-            row += 1
-          end
-        end
-      end
-
-      @[AlwaysInline]
-      private def scatter_from_src(
-        val_ptr : Pointer(T),
-        src_ptr : Pointer(T),
-        stripe_rows : Int32,
-        validity : Arrow::ValidityBitmap,
-      ) : Nil forall T
-        v_words = validity.buffer.as_ptr(UInt64)
-        n_words = stripe_rows >> 6
-        src = 0
-        row = 0
-        w = 0
-        while w < n_words
-          word = v_words[w]
-          if word == UInt64::MAX
-            Intrinsics.memcpy((val_ptr + row).as(Void*), (src_ptr + src).as(Void*), (64 * sizeof(T)).to_u64, false)
-            src += 64
-            row += 64
-          elsif word == 0_u64
-            Intrinsics.memset((val_ptr + row).as(Void*), 0_u8, (64 * sizeof(T)).to_u64, false)
-            row += 64
-          else
-            64.times do
-              if (word & 1_u64) != 0_u64
-                val_ptr[row] = src_ptr[src]
-                src += 1
-              else
-                val_ptr[row] = T.zero
-              end
-              word >>= 1
-              row += 1
-            end
-          end
-          w += 1
-        end
-        if row < stripe_rows
-          word = v_words[n_words]
-          while row < stripe_rows
-            if (word & 1_u64) != 0_u64
-              val_ptr[row] = src_ptr[src]
-              src += 1
-            else
-              val_ptr[row] = T.zero
-            end
-            word >>= 1
-            row += 1
-          end
         end
       end
 
@@ -1712,25 +1499,10 @@ module Arrow
         Math.min(stride, stripe_rows - rg * stride)
       end
 
+      @[AlwaysInline]
       private def read_stream_bytes(io : IO, offset : Int64, length : Int32) : Bytes
         return Bytes.empty if length <= 0
-        io.seek(offset, IO::Seek::Set)
-        buf = Bytes.new(length)
-        io.read_fully(buf)
-        buf
-      end
-
-      private def determine_size(io : IO) : Int64
-        case io
-        when IO::Memory               then io.bytesize.to_i64
-        when ObjectStore::RangeReadIO then io.size
-        else
-          cur = io.pos
-          io.seek(0, IO::Seek::End)
-          sz = io.pos.to_i64
-          io.seek(cur, IO::Seek::Set)
-          sz
-        end
+        Arrow::File::IOUtils.read_range(io, offset, length)
       end
 
       @[AlwaysInline]
@@ -1742,29 +1514,73 @@ module Arrow
         else                    unix_ns
         end
       end
+    end
 
-      private def build_empty_batch(schema : Arrow::Schema, pool : Arrow::MemoryPool) : Arrow::RecordBatch
-        cols = Array(Arrow::ColumnArray).new(schema.size)
-        begin
-          schema.fields.each do |f|
-            cols << case f.data_type.kind
-            when .boolean?            then Arrow::BooleanArrayBuilder.new(0, pool: pool).finish.as(Arrow::ColumnArray)
-            when .int8?               then Arrow::PrimitiveArrayBuilder(Int8).new(0, pool: pool).finish.as(Arrow::ColumnArray)
-            when .int16?              then Arrow::PrimitiveArrayBuilder(Int16).new(0, pool: pool).finish.as(Arrow::ColumnArray)
-            when .int32?, .date32?    then Arrow::PrimitiveArrayBuilder(Int32).new(0, pool: pool, data_type: f.data_type).finish.as(Arrow::ColumnArray)
-            when .int64?, .timestamp? then Arrow::PrimitiveArrayBuilder(Int64).new(0, pool: pool, data_type: f.data_type).finish.as(Arrow::ColumnArray)
-            when .float32?            then Arrow::PrimitiveArrayBuilder(Float32).new(0, pool: pool).finish.as(Arrow::ColumnArray)
-            when .float64?            then Arrow::PrimitiveArrayBuilder(Float64).new(0, pool: pool).finish.as(Arrow::ColumnArray)
-            when .utf8_view?          then Arrow::Utf8ViewArrayBuilder.new(0, pool: pool).finish.as(Arrow::ColumnArray)
-            when .binary_view?        then Arrow::BinaryViewArrayBuilder.new(0, pool: pool).finish.as(Arrow::ColumnArray)
-            else                           raise UnsupportedError.new("Unsupported ORC empty column type: #{f.data_type}")
+    alias Reader = OrcReader
+
+    # Pull-based `Arrow::BatchStream` reading an ORC file one stripe at a time
+    # with stripe pruning, row-group pruning, and column projection. Wrap with
+    # `Arrow::File::LimitedBatchStream` for limit, cooperative cancellation,
+    # and row-count metrics.
+    class OrcBatchStream
+      include Arrow::BatchStream
+
+      getter schema : Arrow::Schema
+
+      @io : IO
+      @meta : OrcFileMeta
+      @options : Arrow::File::ReadOptions
+      @stripe_idx : Int32 = 0
+      @closed : Bool = false
+
+      def initialize(
+        @io : IO,
+        @meta : OrcFileMeta,
+        @schema : Arrow::Schema,
+        @options : Arrow::File::ReadOptions,
+      )
+      end
+
+      def next_batch : Arrow::RecordBatch?
+        return nil if @closed
+        stripes = @meta.footer.stripes
+        predicates = @options.predicates
+        metrics = @options.metrics
+
+        while @stripe_idx < stripes.size
+          si = @stripe_idx
+          @stripe_idx += 1
+
+          if !predicates.empty?
+            if (fm = @meta.metadata) && (ss = fm.stripe_stats[si]?)
+              if StatisticsPruner.can_prune_stripe?(ss.col_stats, @meta.schema, predicates)
+                metrics.try(&.record_stripes_pruned)
+                next
+              end
+            elsif predicates.any?(&.kind.always_false?)
+              metrics.try(&.record_stripes_pruned)
+              next
             end
           end
-          Arrow::RecordBatch.new(schema, cols, 0, nil)
-        rescue ex
-          cols.each(&.release)
-          raise ex
+
+          batch = OrcReader.read_stripe(
+            @io,
+            @meta,
+            si,
+            @options.projection,
+            predicates,
+            @options.pool,
+            metrics,
+          )
+          return batch if batch
         end
+
+        close
+        nil
+      end
+
+      def close : Nil
+        @closed = true
       end
     end
   end

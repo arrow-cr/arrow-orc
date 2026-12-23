@@ -1,65 +1,12 @@
 require "arrow-array"
-require "deflate"
+require "compress/deflate"
 require "snappy"
 require "sync"
 require "./proto"
 
 module Arrow
   module ORC
-    # Thin ORC Snappy wrapper delegating block compression/decompression to `::Snappy`.
-    module SnappyCodec
-      extend self
-
-      HASH_BITS          = ::Snappy::HASH_BITS
-      HASH_SIZE          = ::Snappy::HASH_SIZE
-      MAX_BLOCK_SIZE     = ::Snappy::MAX_BLOCK_SIZE
-      INPUT_MARGIN_BYTES = ::Snappy::INPUT_MARGIN_BYTES
-      MAX_COPY_OFFSET    = ::Snappy::MAX_COPY_OFFSET
-
-      @[AlwaysInline]
-      def max_compressed_length(src_size : Int32) : Int32
-        ::Snappy.max_compressed_length(src_size)
-      end
-
-      # Reads the uncompressed byte length from a Snappy block header without decompressing.
-      @[AlwaysInline]
-      def uncompressed_length(src : Bytes) : Int32
-        ::Snappy.uncompressed_length(src)
-      rescue ex : ::Snappy::Error
-        raise FormatError.new(ex.message)
-      end
-
-      def decompress(src : Bytes) : Bytes
-        ::Snappy.decompress(src)
-      rescue ex : ::Snappy::Error
-        raise FormatError.new(ex.message)
-      end
-
-      # Decompresses a Snappy block directly into `dst_ptr` (which must have capacity >= `dst_cap`).
-      # Returns the exact number of uncompressed bytes written.
-      def decompress_into(src : Bytes, dst_ptr : Pointer(UInt8), dst_cap : Int32) : Int32
-        ::Snappy.decompress_into(src, dst_ptr, dst_cap)
-      rescue ex : ::Snappy::Error
-        raise FormatError.new(ex.message)
-      end
-
-      def compress(src : Bytes) : Bytes
-        ::Snappy.compress(src)
-      end
-
-      def compress_into(
-        src : Bytes,
-        dst_ptr : Pointer(UInt8),
-        hash_table : Slice(UInt16)? = nil,
-      ) : Int32
-        ::Snappy.compress_into(src, dst_ptr, hash_table)
-      rescue ex : ::Snappy::Error
-        raise FormatError.new(ex.message)
-      end
-    end
-
-    # Reusable thread-safe scratch pool for ORC Snappy/Zlib compression & decompression,
-    # delegating raw deflate stream pooling to `::Deflate::ScratchPool` and Snappy to `::Snappy`.
+    # Reusable thread-safe scratch pool for ORC Snappy/Zlib compression & decompression.
     class CompressionScratch
       MAX_POOLED = 16
       @@mutex = Sync::Mutex.new
@@ -67,16 +14,19 @@ module Arrow
 
       property snappy_ht : Slice(UInt16)? = nil
       property comp_buf : Bytes = Bytes.empty
-      @deflate : ::Deflate::Scratch? = nil
+      @zlib_io : IO::Memory? = nil
 
       def self.acquire : CompressionScratch
         @@mutex.synchronize { @@pool.pop? } || new
       end
 
       def release : Nil
-        if d = @deflate
-          @deflate = nil
-          ::Deflate::ScratchPool.release(d)
+        if io = @zlib_io
+          if io.bytesize > 4 * 1024 * 1024
+            @zlib_io = nil
+          else
+            io.clear
+          end
         end
         @comp_buf = Bytes.empty if @comp_buf.size > 4 * 1024 * 1024
         @@mutex.synchronize do
@@ -85,28 +35,30 @@ module Arrow
       end
 
       def compress_snappy(raw : Bytes) : Bytes
-        bound = SnappyCodec.max_compressed_length(raw.size)
+        bound = ::Snappy.max_compressed_length(raw.size)
         if @comp_buf.size < bound
           @comp_buf = Bytes.new(Math.max(bound, @comp_buf.size * 2))
         end
-        ht = @snappy_ht ||= Slice(UInt16).new(SnappyCodec::HASH_SIZE, 0_u16)
-        written = SnappyCodec.compress_into(raw, @comp_buf.to_unsafe, ht)
+        ht = @snappy_ht ||= Slice(UInt16).new(::Snappy::HASH_SIZE, 0_u16)
+        written = ::Snappy.compress_into(raw, @comp_buf.to_unsafe, ht)
         @comp_buf[0, written]
+      rescue ex : ::Snappy::Error
+        raise FormatError.new(ex.message)
       end
 
       def compress_zlib(raw : Bytes) : Bytes
-        sc = @deflate ||= ::Deflate::ScratchPool.acquire
-        sc.compress_raw(raw)
-      rescue ex : ::Deflate::Error
+        io = @zlib_io ||= IO::Memory.new(raw.size)
+        io.clear
+        Compress::Deflate::Writer.open(io, level: 1) { |w| w.write(raw) }
+        io.to_slice
+      rescue ex : Compress::Deflate::Error
         raise FormatError.new("ORC zlib deflate failed: #{ex.message}")
       end
 
       def decompress_zlib_into(compressed : Bytes, io : IO::Memory) : Nil
         return if compressed.empty?
-        sc = @deflate ||= ::Deflate::ScratchPool.acquire
-        raw = sc.decompress_raw(compressed)
-        io.write(raw) unless raw.empty?
-      rescue ex : ::Deflate::Error
+        Compress::Deflate::Reader.open(IO::Memory.new(compressed, writable: false)) { |r| IO.copy(r, io) }
+      rescue ex : Compress::Deflate::Error
         raise FormatError.new("ORC zlib inflate failed: #{ex.message}")
       end
     end
@@ -240,11 +192,15 @@ module Arrow
           if is_orig0
             return payload
           elsif kind.snappy?
-            return SnappyCodec.decompress(payload)
+            begin
+              return ::Snappy.decompress(payload)
+            rescue ex : ::Snappy::Error
+              raise FormatError.new(ex.message)
+            end
           elsif kind.zlib?
             begin
-              return ::Deflate.decompress_raw(payload)
-            rescue ex : ::Deflate::Error
+              return Compress::Deflate::Reader.open(IO::Memory.new(payload, writable: false), &.getb_to_end)
+            rescue ex : Compress::Deflate::Error
               raise FormatError.new("ORC zlib inflate failed: #{ex.message}")
             end
           end
@@ -277,7 +233,7 @@ module Arrow
             elsif kind.zlib?
               sc.decompress_zlib_into(payload, io)
             else
-              io.write(decompress_block(payload, kind))
+              raise UnsupportedError.new("Unsupported ORC compression codec: #{kind}")
             end
           end
         ensure
@@ -323,18 +279,6 @@ module Arrow
         {buf, raw.size}
       end
 
-      # Decompresses a single ORC compression chunk sequence starting at `start_offset`
-      # up to `end_offset` (or end of `compressed`).
-      def decompress_slice(
-        compressed : Bytes,
-        kind : CompressionKind,
-        start_offset : Int32,
-        end_offset : Int32 = compressed.size,
-      ) : Bytes
-        return Bytes.empty if start_offset >= end_offset
-        decompress_stream(compressed[start_offset, end_offset - start_offset], kind)
-      end
-
       private def compute_snappy_stream_uncompressed_size(compressed : Bytes) : Int32
         p = compressed.to_unsafe
         n = compressed.size
@@ -350,7 +294,11 @@ module Arrow
           if is_original
             total += chunk_len
           else
-            total += SnappyCodec.uncompressed_length(compressed[pos, chunk_len])
+            total += begin
+              ::Snappy.uncompressed_length(compressed[pos, chunk_len])
+            rescue ex : ::Snappy::Error
+              raise FormatError.new(ex.message)
+            end
           end
           pos += chunk_len
         end
@@ -371,7 +319,11 @@ module Arrow
             Intrinsics.memcpy((dst_ptr + out_pos).as(Void*), (p + pos).as(Void*), chunk_len.to_u64, false)
             out_pos += chunk_len
           else
-            written = SnappyCodec.decompress_into(compressed[pos, chunk_len], dst_ptr + out_pos, dst_cap - out_pos)
+            written = begin
+              ::Snappy.decompress_into(compressed[pos, chunk_len], dst_ptr + out_pos, dst_cap - out_pos)
+            rescue ex : ::Snappy::Error
+              raise FormatError.new(ex.message)
+            end
             out_pos += written
           end
           pos += chunk_len
@@ -392,30 +344,6 @@ module Arrow
           sc.compress_zlib(raw)
         when .snappy?
           sc.compress_snappy(raw)
-        else
-          raise UnsupportedError.new("Unsupported ORC compression codec: #{kind}")
-        end
-      end
-
-      private def compress_block(raw : Bytes, kind : CompressionKind) : Bytes
-        sc = CompressionScratch.acquire
-        begin
-          compress_block_with_scratch(raw, kind, sc).dup
-        ensure
-          sc.release
-        end
-      end
-
-      private def decompress_block(compressed : Bytes, kind : CompressionKind) : Bytes
-        case kind
-        when .zlib?
-          begin
-            ::Deflate.decompress_raw(compressed)
-          rescue ex : ::Deflate::Error
-            raise FormatError.new("ORC zlib inflate failed: #{ex.message}")
-          end
-        when .snappy?
-          SnappyCodec.decompress(compressed)
         else
           raise UnsupportedError.new("Unsupported ORC compression codec: #{kind}")
         end

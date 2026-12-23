@@ -41,6 +41,26 @@ describe Arrow::ORC do
       st.has_null?.should be_true
       st.int_statistics.not_nil!.minimum.should eq(-50_i64)
       st.int_statistics.not_nil!.maximum.should eq(999_i64)
+
+      # Verify proto2 zero/empty scalar fields survive encode/decode round-trips
+      zero_cs = ORC::ColumnStatistics.new(
+        number_of_values: 0_u64,
+        int_statistics: ORC::IntegerStatistics.new(0_i64, 0_i64, 0_i64),
+        double_statistics: ORC::DoubleStatistics.new(0.0, 0.0, 0.0),
+        string_statistics: ORC::StringStatistics.new("", "", 0_i64),
+        date_statistics: ORC::DateStatistics.new(0, 0),
+        has_null: false,
+      )
+      zero_cs2 = ORC::ColumnStatistics.decode(zero_cs.encode)
+      zero_cs2.int_statistics.not_nil!.minimum.should eq(0_i64)
+      zero_cs2.int_statistics.not_nil!.maximum.should eq(0_i64)
+      zero_cs2.double_statistics.not_nil!.minimum.should eq(0.0)
+      zero_cs2.string_statistics.not_nil!.minimum.should eq("")
+      zero_cs2.date_statistics.not_nil!.minimum.should eq(0)
+
+      # Verify Reader/Writer aliases match OrcReader/OrcWriter
+      ORC::Reader.should eq(ORC::OrcReader)
+      ORC::Writer.should eq(ORC::OrcWriter)
     end
 
     it "round-trips NONE, ZLIB, and SNAPPY compression chunks across multi-block payloads" do

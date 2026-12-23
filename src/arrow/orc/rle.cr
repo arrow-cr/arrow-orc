@@ -472,9 +472,19 @@ module Arrow
       end
 
       @[AlwaysInline]
+      protected def write_varint(io : IO, v : UInt64) : Nil
+        n = v
+        while n >= 0x80_u64
+          io.write_byte(((n & 0x7F_u64) | 0x80_u64).to_u8)
+          n >>= 7
+        end
+        io.write_byte(n.to_u8)
+      end
+
+      @[AlwaysInline]
       private def write_int(io : IO, v : Int64, signed : Bool) : Nil
-        u = signed ? ((v.to_u64! << 1) ^ (v >> 63).to_u64!) : v.to_u64!
-        ProtoWire.write_varint(io, u)
+        u = signed ? Protobuf.encode_zigzag64(v) : v.to_u64!
+        write_varint(io, u)
       end
 
       private def read_int(src : Bytes, pos : Int32, signed : Bool) : {Int64, Int32}
@@ -676,8 +686,8 @@ module Arrow
         b1 = (len_m1 & 0xFF).to_u8
         io.write_byte(b0)
         io.write_byte(b1)
-        ProtoWire.write_varint(io, signed ? zigzag_encode(base) : base.to_u64!)
-        ProtoWire.write_varint(io, zigzag_encode(delta_base))
+        IntegerRleV1.write_varint(io, signed ? zigzag_encode(base) : base.to_u64!)
+        IntegerRleV1.write_varint(io, zigzag_encode(delta_base))
       end
 
       def encode_delta(values : Slice(Int64) | Array(Int64), offset : Int32, length : Int32, signed : Bool, io : IO) : Nil
@@ -713,8 +723,8 @@ module Arrow
         b1 = (len_m1 & 0xFF).to_u8
         io.write_byte(b0)
         io.write_byte(b1)
-        ProtoWire.write_varint(io, signed ? zigzag_encode(base) : base.to_u64!)
-        ProtoWire.write_varint(io, zigzag_encode(delta_base))
+        IntegerRleV1.write_varint(io, signed ? zigzag_encode(base) : base.to_u64!)
+        IntegerRleV1.write_varint(io, zigzag_encode(delta_base))
         pack_bits(io, bw, deltas.size) { |k| deltas[k] }
       end
 
