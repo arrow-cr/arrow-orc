@@ -136,6 +136,7 @@ module Arrow
       @buffered_batches : Array(Arrow::RecordBatch)
       @buffered_rows : Int32 = 0
       @current_offset : UInt64 = 0_u64
+      @comp_scratch : CompressionScratch? = nil
 
       def initialize(
         @io : IO,
@@ -206,50 +207,61 @@ module Arrow
 
       def close : Nil
         return if @closed
-        flush_stripe
-        @closed = true
+        begin
+          flush_stripe
+          @closed = true
 
-        content_length = @current_offset - ORC_MAGIC.size.to_u64
+          content_length = @current_offset - ORC_MAGIC.size.to_u64
 
-        # 1. Write compressed FileMetadata (stripe statistics)
-        file_meta = FileMetadata.new(@stripe_stats)
-        meta_bytes = CompressionChunkCodec.compress_stream(file_meta.encode, @options.compression, @options.compression_block_size)
-        @io.write(meta_bytes) unless meta_bytes.empty?
+          # 1. Write compressed FileMetadata (stripe statistics)
+          file_meta = FileMetadata.new(@stripe_stats)
+          meta_bytes = CompressionChunkCodec.compress_stream(file_meta.encode, @options.compression, @options.compression_block_size)
+          @io.write(meta_bytes) unless meta_bytes.empty?
 
-        # 2. Write compressed Footer
-        user_meta = {} of String => Bytes
-        if tu = OrcSchemaMapper.encode_time_units(@schema)
-          user_meta[OrcSchemaMapper::TIME_UNIT_META_KEY] = tu
+          # 2. Write compressed Footer
+          user_meta = {} of String => Bytes
+          if tu = OrcSchemaMapper.encode_time_units(@schema)
+            user_meta[OrcSchemaMapper::TIME_UNIT_META_KEY] = tu
+          end
+          footer = Footer.new(
+            header_length: ORC_MAGIC.size.to_u64,
+            content_length: content_length,
+            stripes: @stripes,
+            types: @orc_types,
+            metadata: user_meta,
+            number_of_rows: @rows_written.to_u64,
+            statistics: @file_stats,
+            row_index_stride: @options.row_index_stride.to_u32,
+          )
+          footer_bytes = CompressionChunkCodec.compress_stream(footer.encode, @options.compression, @options.compression_block_size)
+          @io.write(footer_bytes)
+
+          # 3. Write uncompressed PostScript
+          ps = PostScript.new(
+            footer_length: footer_bytes.size.to_u64,
+            compression: @options.compression,
+            compression_block_size: @options.compression_block_size.to_u64,
+            version: [0_u32, 12_u32],
+            metadata_length: meta_bytes.size.to_u64,
+            writer_version: 6_u32,
+            magic: "ORC",
+          )
+          ps_bytes = ps.encode
+          raise FormatError.new("ORC PostScript exceeds 255 bytes (#{ps_bytes.size})") if ps_bytes.size > 255
+          @io.write(ps_bytes)
+
+          # 4. Write 1-byte postscript length
+          @io.write_byte(ps_bytes.size.to_u8)
+        ensure
+          if sc = @comp_scratch
+            @comp_scratch = nil
+            sc.release
+          end
         end
-        footer = Footer.new(
-          header_length: ORC_MAGIC.size.to_u64,
-          content_length: content_length,
-          stripes: @stripes,
-          types: @orc_types,
-          metadata: user_meta,
-          number_of_rows: @rows_written.to_u64,
-          statistics: @file_stats,
-          row_index_stride: @options.row_index_stride.to_u32,
-        )
-        footer_bytes = CompressionChunkCodec.compress_stream(footer.encode, @options.compression, @options.compression_block_size)
-        @io.write(footer_bytes)
+      end
 
-        # 3. Write uncompressed PostScript
-        ps = PostScript.new(
-          footer_length: footer_bytes.size.to_u64,
-          compression: @options.compression,
-          compression_block_size: @options.compression_block_size.to_u64,
-          version: [0_u32, 12_u32],
-          metadata_length: meta_bytes.size.to_u64,
-          writer_version: 6_u32,
-          magic: "ORC",
-        )
-        ps_bytes = ps.encode
-        raise FormatError.new("ORC PostScript exceeds 255 bytes (#{ps_bytes.size})") if ps_bytes.size > 255
-        @io.write(ps_bytes)
-
-        # 4. Write 1-byte postscript length
-        @io.write_byte(ps_bytes.size.to_u8)
+      private def acquire_comp_scratch : CompressionScratch
+        @comp_scratch ||= CompressionScratch.acquire
       end
 
       def self.write_batches(
@@ -368,7 +380,17 @@ module Arrow
         present_positions : Array(Array(UInt64))? = nil
         if has_any_null
           rg_row_starts = Array(Int32).new(num_rgs) { |rg| rg * stride }
-          pb, ppos = encode_continuous_boolean_stream(n_rows, rg_row_starts, comp, bsize) { |i| col.valid?(i) }
+          if (v = col.validity) && (v.bit_offset & 7) == 0
+            pb, ppos = encode_continuous_boolean_stream_from_lsb_bitmap(
+              v.buffer.data_ptr + (v.bit_offset >> 3),
+              n_rows,
+              rg_row_starts,
+              comp,
+              bsize,
+            )
+          else
+            pb, ppos = encode_continuous_boolean_stream(n_rows, rg_row_starts, comp, bsize) { |i| col.valid?(i) }
+          end
           present_bytes = pb
           present_positions = ppos
         end
@@ -476,6 +498,13 @@ module Arrow
           {ColumnEncoding.new(ColumnEncodingKind::Direct), stripe_stat, RowIndex.new(ri_entries), out_streams}
         when .int16?, .int32?, .int64?, .date32?
           data_io = IO::Memory.new
+          vals = Array(Int64).new(stride)
+          raw_io = IO::Memory.new(stride * 2)
+          sc = comp.none? ? nil : acquire_comp_scratch
+          validity = col.validity
+          v_aligned = has_any_null && !validity.nil? && (validity.bit_offset & 7) == 0
+          v_bytes = v_aligned ? (validity.not_nil!.buffer.data_ptr + (validity.not_nil!.bit_offset >> 3)) : Pointer(UInt8).null
+
           num_rgs.times do |rg|
             rg_start = rg * stride
             rg_len = Math.min(stride, n_rows - rg_start)
@@ -484,31 +513,76 @@ module Arrow
               positions.concat(ppos[rg])
             end
             record_stream_pos(positions, comp, data_io.size.to_u64, is_rle: true)
-            vals = Array(Int64).new(rg_len)
-            min_v : Int64? = nil
-            max_v : Int64? = nil
+            vals.clear
+            min_v = Int64::MAX
+            max_v = Int64::MIN
             sum_v = 0_i64
             rg_has_null = false
-            rg_len.times do |k|
-              idx = rg_start + k
-              if col.null?(idx)
-                rg_has_null = true
+
+            case col
+            when Arrow::Int64Array
+              ptr = col.values_ptr
+              if !has_any_null
+                rg_len.times do |k|
+                  v64 = ptr[rg_start + k]
+                  vals << v64
+                  min_v = v64 if v64 < min_v
+                  max_v = v64 if v64 > max_v
+                  sum_v &+= v64
+                end
               else
-                v64 = extract_int64(col, idx)
-                vals << v64
-                min_v = min_v.nil? || v64 < min_v ? v64 : min_v
-                max_v = max_v.nil? || v64 > max_v ? v64 : max_v
-                sum_v &+= v64
+                rg_len.times do |k|
+                  idx = rg_start + k
+                  is_valid = v_aligned ? (((v_bytes[idx >> 3] >> (idx & 7)) & 1_u8) != 0_u8) : col.valid?(idx)
+                  if !is_valid
+                    rg_has_null = true
+                  else
+                    v64 = ptr[idx]
+                    vals << v64
+                    min_v = v64 if v64 < min_v
+                    max_v = v64 if v64 > max_v
+                    sum_v &+= v64
+                  end
+                end
+              end
+            when Arrow::Int32Array
+              ptr = col.values_ptr
+              rg_len.times do |k|
+                idx = rg_start + k
+                is_valid = !has_any_null || (v_aligned ? (((v_bytes[idx >> 3] >> (idx & 7)) & 1_u8) != 0_u8) : col.valid?(idx))
+                if !is_valid
+                  rg_has_null = true
+                else
+                  v64 = ptr[idx].to_i64
+                  vals << v64
+                  min_v = v64 if v64 < min_v
+                  max_v = v64 if v64 > max_v
+                  sum_v &+= v64
+                end
+              end
+            else
+              rg_len.times do |k|
+                idx = rg_start + k
+                if col.null?(idx)
+                  rg_has_null = true
+                else
+                  v64 = extract_int64(col, idx)
+                  vals << v64
+                  min_v = v64 if v64 < min_v
+                  max_v = v64 if v64 > max_v
+                  sum_v &+= v64
+                end
               end
             end
-            raw_io = IO::Memory.new
+
+            raw_io.clear
             IntegerRleV2.encode(vals, signed: true, io: raw_io)
-            CompressionChunkCodec.write_compressed_chunks(data_io, raw_io.to_slice, comp, bsize)
+            CompressionChunkCodec.write_compressed_chunks(data_io, raw_io.to_slice, comp, bsize, sc)
 
             rg_stat = if dt.kind.date32?
                         ColumnStatistics.new(
                           number_of_values: vals.size.to_u64,
-                          date_statistics: vals.empty? ? nil : DateStatistics.new(min_v.not_nil!.to_i32, max_v.not_nil!.to_i32),
+                          date_statistics: vals.empty? ? nil : DateStatistics.new(min_v.to_i32, max_v.to_i32),
                           has_null: rg_has_null,
                         )
                       else
@@ -529,7 +603,15 @@ module Arrow
           {ColumnEncoding.new(ColumnEncodingKind::DirectV2), stripe_stat, RowIndex.new(ri_entries), out_streams}
         when .float32?
           arr = col.as(Arrow::Float32Array)
+          ptr = arr.values_ptr
           data_io = IO::Memory.new
+          raw_buf = Slice(Float32).new(stride)
+          raw_ptr = raw_buf.to_unsafe
+          sc = comp.none? ? nil : acquire_comp_scratch
+          validity = arr.validity
+          v_aligned = has_any_null && !validity.nil? && (validity.bit_offset & 7) == 0
+          v_bytes = v_aligned ? (validity.not_nil!.buffer.data_ptr + (validity.not_nil!.bit_offset >> 3)) : Pointer(UInt8).null
+
           num_rgs.times do |rg|
             rg_start = rg * stride
             rg_len = Math.min(stride, n_rows - rg_start)
@@ -538,32 +620,39 @@ module Arrow
               positions.concat(ppos[rg])
             end
             record_stream_pos(positions, comp, data_io.size.to_u64, is_rle: false)
-            raw_io = IO::Memory.new(rg_len * 4)
-            min_v : Float64? = nil
-            max_v : Float64? = nil
+            has_val = false
+            min_v = 0.0
+            max_v = 0.0
             sum_v = 0.0
-            non_null_c = 0_u64
+            out_c = 0
             rg_has_null = false
             rg_len.times do |k|
               idx = rg_start + k
-              if arr.null?(idx)
+              is_valid = !has_any_null || (v_aligned ? (((v_bytes[idx >> 3] >> (idx & 7)) & 1_u8) != 0_u8) : arr.valid?(idx))
+              if !is_valid
                 rg_has_null = true
               else
-                v = arr.raw_value(idx)
-                raw_io.write_bytes(v, IO::ByteFormat::LittleEndian)
+                v = ptr[idx]
+                raw_ptr[out_c] = v
+                out_c += 1
                 v64 = v.to_f64
                 unless v64.nan?
-                  min_v = min_v.nil? || v64 < min_v ? v64 : min_v
-                  max_v = max_v.nil? || v64 > max_v ? v64 : max_v
+                  if !has_val
+                    min_v = v64; max_v = v64; has_val = true
+                  elsif v64 < min_v
+                    min_v = v64
+                  elsif v64 > max_v
+                    max_v = v64
+                  end
                   sum_v += v64
                 end
-                non_null_c += 1_u64
               end
             end
-            CompressionChunkCodec.write_compressed_chunks(data_io, raw_io.to_slice, comp, bsize)
+            raw_slice = Bytes.new(raw_ptr.as(Pointer(UInt8)), out_c * 4)
+            CompressionChunkCodec.write_compressed_chunks(data_io, raw_slice, comp, bsize, sc)
             rg_stat = ColumnStatistics.new(
-              number_of_values: non_null_c,
-              double_statistics: (min_v && max_v) ? DoubleStatistics.new(min_v, max_v, sum_v) : nil,
+              number_of_values: out_c.to_u64,
+              double_statistics: has_val ? DoubleStatistics.new(min_v, max_v, sum_v) : nil,
               has_null: rg_has_null,
             )
             stripe_stat.merge!(rg_stat)
@@ -577,7 +666,15 @@ module Arrow
           {ColumnEncoding.new(ColumnEncodingKind::Direct), stripe_stat, RowIndex.new(ri_entries), out_streams}
         when .float64?
           arr = col.as(Arrow::Float64Array)
+          ptr = arr.values_ptr
           data_io = IO::Memory.new
+          raw_buf = Slice(Float64).new(stride)
+          raw_ptr = raw_buf.to_unsafe
+          sc = comp.none? ? nil : acquire_comp_scratch
+          validity = arr.validity
+          v_aligned = has_any_null && !validity.nil? && (validity.bit_offset & 7) == 0
+          v_bytes = v_aligned ? (validity.not_nil!.buffer.data_ptr + (validity.not_nil!.bit_offset >> 3)) : Pointer(UInt8).null
+
           num_rgs.times do |rg|
             rg_start = rg * stride
             rg_len = Math.min(stride, n_rows - rg_start)
@@ -586,31 +683,57 @@ module Arrow
               positions.concat(ppos[rg])
             end
             record_stream_pos(positions, comp, data_io.size.to_u64, is_rle: false)
-            raw_io = IO::Memory.new(rg_len * 8)
-            min_v : Float64? = nil
-            max_v : Float64? = nil
+            has_val = false
+            min_v = 0.0
+            max_v = 0.0
             sum_v = 0.0
-            non_null_c = 0_u64
+            out_c = 0
             rg_has_null = false
-            rg_len.times do |k|
-              idx = rg_start + k
-              if arr.null?(idx)
-                rg_has_null = true
-              else
-                v = arr.raw_value(idx)
-                raw_io.write_bytes(v, IO::ByteFormat::LittleEndian)
+            if !has_any_null
+              rg_len.times do |k|
+                v = ptr[rg_start + k]
                 unless v.nan?
-                  min_v = min_v.nil? || v < min_v ? v : min_v
-                  max_v = max_v.nil? || v > max_v ? v : max_v
+                  if !has_val
+                    min_v = v; max_v = v; has_val = true
+                  elsif v < min_v
+                    min_v = v
+                  elsif v > max_v
+                    max_v = v
+                  end
                   sum_v += v
                 end
-                non_null_c += 1_u64
               end
+              out_c = rg_len
+              raw_slice = Bytes.new((ptr + rg_start).as(Pointer(UInt8)), out_c * 8)
+              CompressionChunkCodec.write_compressed_chunks(data_io, raw_slice, comp, bsize, sc)
+            else
+              rg_len.times do |k|
+                idx = rg_start + k
+                is_valid = v_aligned ? (((v_bytes[idx >> 3] >> (idx & 7)) & 1_u8) != 0_u8) : arr.valid?(idx)
+                if !is_valid
+                  rg_has_null = true
+                else
+                  v = ptr[idx]
+                  raw_ptr[out_c] = v
+                  out_c += 1
+                  unless v.nan?
+                    if !has_val
+                      min_v = v; max_v = v; has_val = true
+                    elsif v < min_v
+                      min_v = v
+                    elsif v > max_v
+                      max_v = v
+                    end
+                    sum_v += v
+                  end
+                end
+              end
+              raw_slice = Bytes.new(raw_ptr.as(Pointer(UInt8)), out_c * 8)
+              CompressionChunkCodec.write_compressed_chunks(data_io, raw_slice, comp, bsize, sc)
             end
-            CompressionChunkCodec.write_compressed_chunks(data_io, raw_io.to_slice, comp, bsize)
             rg_stat = ColumnStatistics.new(
-              number_of_values: non_null_c,
-              double_statistics: (min_v && max_v) ? DoubleStatistics.new(min_v, max_v, sum_v) : nil,
+              number_of_values: out_c.to_u64,
+              double_statistics: has_val ? DoubleStatistics.new(min_v, max_v, sum_v) : nil,
               has_null: rg_has_null,
             )
             stripe_stat.merge!(rg_stat)
@@ -692,6 +815,54 @@ module Arrow
         end
       end
 
+      private struct StringDictSlot
+        property hash : UInt64
+        property offset : Int32
+        property len : Int32
+        property id : Int32
+
+        def initialize(@hash = 0_u64, @offset = 0, @len = 0, @id = -1)
+        end
+      end
+
+      @[AlwaysInline]
+      private def hash_raw_bytes(ptr : Pointer(UInt8), len : Int32) : UInt64
+        h = 0xcbf29ce484222325_u64 ^ len.to_u64
+        i = 0
+        while i + 8 <= len
+          w = 0_u64
+          Intrinsics.memcpy(pointerof(w).as(Void*), (ptr + i).as(Void*), 8_u64, false)
+          h = (h ^ w) &* 0x100000001b3_u64
+          i += 8
+        end
+        if i + 4 <= len
+          w32 = 0_u32
+          Intrinsics.memcpy(pointerof(w32).as(Void*), (ptr + i).as(Void*), 4_u64, false)
+          h = (h ^ w32.to_u64) &* 0x100000001b3_u64
+          i += 4
+        end
+        while i < len
+          h = (h ^ ptr[i].to_u64) &* 0x100000001b3_u64
+          i += 1
+        end
+        h ^ (h >> 33)
+      end
+
+      @[AlwaysInline]
+      private def compare_raw_bytes(p1 : Pointer(UInt8), l1 : Int32, p2 : Pointer(UInt8), l2 : Int32) : Int32
+        min_len = l1 < l2 ? l1 : l2
+        if min_len > 0
+          b1 = p1[0]
+          b2 = p2[0]
+          return b1.to_i32 - b2.to_i32 if b1 != b2
+          if min_len > 1
+            c = Arrow::AlignedLibC.memcmp((p1 + 1).as(Void*), (p2 + 1).as(Void*), (min_len - 1).to_u64)
+            return c if c != 0
+          end
+        end
+        l1 <=> l2
+      end
+
       private def encode_string_column(
         arr : Arrow::Utf8ViewArray,
         col_id : UInt32,
@@ -703,27 +874,155 @@ module Arrow
       ) : {ColumnEncoding, ColumnStatistics, RowIndex, Array({StreamInfo, Bytes})}
         comp = @options.compression
         bsize = @options.compression_block_size
+        sc = comp.none? ? nil : acquire_comp_scratch
         non_null_total = n_rows - arr.null_count
+        has_nulls = arr.null_count > 0
+        validity = arr.validity
+        v_aligned = has_nulls && !validity.nil? && (validity.bit_offset & 7) == 0
+        v_bytes = v_aligned ? (validity.not_nil!.buffer.data_ptr + (validity.not_nil!.bit_offset >> 3)) : Pointer(UInt8).null
+        vptr = arr.views_ptr
+        buf_ptrs = arr.data_buffers.map(&.data_ptr)
+        bptrs = buf_ptrs.to_unsafe
 
-        # Decide between DICTIONARY_V2 and DIRECT_V2 based on cardinality ratio
-        dict_map = Hash(String, Int32).new
-        dict_values = [] of String
+        # Single-pass zero-allocation dictionary builder with early high-cardinality abort.
         use_dict = false
+        dict_data_raw = IO::Memory.new(256)
+        dict_lens = [] of Int64
+        dict_offsets = [] of Int32
+        dict_size = 0
+        all_indices = Slice(Int64).empty
+        rg_idx_counts = Array(Int32).new(num_rgs, 0)
+        rg_stats_dict = Array(ColumnStatistics).new(num_rgs)
 
         if non_null_total > 0 && @options.dictionary_key_size_threshold > 0.0
-          max_distinct = Math.max(1, (non_null_total.to_f64 * @options.dictionary_key_size_threshold).to_i32)
+          threshold = @options.dictionary_key_size_threshold
+          max_distinct = Math.max(1, (non_null_total.to_f64 * threshold).to_i32)
+          cap = 256
+          mask = cap - 1
+          table = Slice(StringDictSlot).new(cap) { StringDictSlot.new }
+          tptr = table.to_unsafe
+          all_indices = Slice(Int64).new(non_null_total)
+          idx_ptr = all_indices.to_unsafe
+          out_i = 0
+          seen = 0
           use_dict = true
-          n_rows.times do |i|
-            next if arr.null?(i)
-            s = String.new(arr.raw_bytes(i))
-            unless dict_map.has_key?(s)
-              if dict_values.size >= max_distinct
-                use_dict = false
-                break
+
+          num_rgs.times do |rg|
+            rg_start = rg * stride
+            rg_len = Math.min(stride, n_rows - rg_start)
+            rg_start_out = out_i
+            rg_has_null = false
+            rg_min_id = -1
+            rg_max_id = -1
+            rg_sum_len = 0_i64
+
+            rg_len.times do |k|
+              idx = rg_start + k
+              if has_nulls
+                is_valid = v_aligned ? (((v_bytes[idx >> 3] >> (idx & 7)) & 1_u8) != 0_u8) : arr.valid?(idx)
+                unless is_valid
+                  rg_has_null = true
+                  next
+                end
               end
-              dict_map[s] = dict_values.size
-              dict_values << s
+              vp = vptr + idx
+              slen = vp.value.length
+              src = if slen <= Arrow::StringView::INLINE_MAX_LEN
+                      vp.as(Pointer(UInt8)) + 4
+                    else
+                      bptrs[vp.value.buffer_index] + vp.value.buffer_offset
+                    end
+              seen += 1
+
+              h = hash_raw_bytes(src, slen)
+              slot = (h & mask.to_u64).to_i32
+              found = -1
+              dbuf = dict_data_raw.buffer
+              loop do
+                e = tptr[slot]
+                if e.id == -1
+                  break
+                elsif e.hash == h && e.len == slen &&
+                      (slen == 0 || Arrow::AlignedLibC.memcmp((dbuf + e.offset).as(Void*), src.as(Void*), slen.to_u64) == 0)
+                  found = e.id
+                  break
+                end
+                slot = (slot + 1) & mask
+              end
+
+              if found == -1
+                if dict_size >= max_distinct || (seen >= 512 && dict_size.to_f64 > seen.to_f64 * threshold)
+                  use_dict = false
+                  break
+                end
+                if (dict_size + 1) * 10 >= cap * 7
+                  new_cap = cap * 2
+                  new_mask = new_cap - 1
+                  new_table = Slice(StringDictSlot).new(new_cap) { StringDictSlot.new }
+                  ntptr = new_table.to_unsafe
+                  cap.times do |s|
+                    e = tptr[s]
+                    next if e.id == -1
+                    ns = (e.hash & new_mask.to_u64).to_i32
+                    while ntptr[ns].id != -1
+                      ns = (ns + 1) & new_mask
+                    end
+                    ntptr[ns] = e
+                  end
+                  cap = new_cap
+                  mask = new_mask
+                  table = new_table
+                  tptr = ntptr
+                  slot = (h & mask.to_u64).to_i32
+                  while tptr[slot].id != -1
+                    slot = (slot + 1) & mask
+                  end
+                end
+                off = dict_data_raw.bytesize
+                dict_data_raw.write(Bytes.new(src, slen)) if slen > 0
+                found = dict_size
+                tptr[slot] = StringDictSlot.new(h, off, slen, found)
+                dict_offsets << off
+                dict_lens << slen.to_i64
+                dict_size += 1
+              end
+
+              idx_ptr[out_i] = found.to_i64
+              out_i += 1
+              rg_sum_len &+= slen.to_i64
+
+              # Compare against current RG min/max dictionary entry without allocating Strings!
+              if rg_min_id == -1
+                rg_min_id = found
+                rg_max_id = found
+              elsif found != rg_min_id && found != rg_max_id
+                dbuf2 = dict_data_raw.buffer
+                fp = dbuf2 + dict_offsets[found]
+                fl = dict_lens[found].to_i32
+                if compare_raw_bytes(fp, fl, dbuf2 + dict_offsets[rg_min_id], dict_lens[rg_min_id].to_i32) < 0
+                  rg_min_id = found
+                elsif compare_raw_bytes(fp, fl, dbuf2 + dict_offsets[rg_max_id], dict_lens[rg_max_id].to_i32) > 0
+                  rg_max_id = found
+                end
+              end
             end
+
+            break unless use_dict
+            rg_count = out_i - rg_start_out
+            rg_idx_counts[rg] = rg_count
+            rg_stat = if rg_count == 0
+                        ColumnStatistics.new(number_of_values: 0_u64, has_null: rg_has_null)
+                      else
+                        dbuf_s = dict_data_raw.buffer
+                        min_str = String.new(Bytes.new(dbuf_s + dict_offsets[rg_min_id], dict_lens[rg_min_id].to_i32))
+                        max_str = String.new(Bytes.new(dbuf_s + dict_offsets[rg_max_id], dict_lens[rg_max_id].to_i32))
+                        ColumnStatistics.new(
+                          number_of_values: rg_count.to_u64,
+                          string_statistics: StringStatistics.new(min_str, max_str, rg_sum_len),
+                          has_null: rg_has_null,
+                        )
+                      end
+            rg_stats_dict << rg_stat
           end
         end
 
@@ -732,58 +1031,36 @@ module Arrow
         out_streams = [] of {StreamInfo, Bytes}
 
         if use_dict
-          # DICTIONARY_V2: DICTIONARY_DATA (bytes) + LENGTH (RLEv2 unsigned) + DATA (RLEv2 unsigned indices)
-          dict_data_raw = IO::Memory.new
-          dict_lens = Array(Int64).new(dict_values.size)
-          dict_values.each do |s|
-            sl = s.to_slice
-            dict_data_raw.write(sl) unless sl.empty?
-            dict_lens << sl.size.to_i64
-          end
-          dict_len_raw = IO::Memory.new
+          dict_len_raw = IO::Memory.new(dict_size * 2 + 16)
           IntegerRleV2.encode(dict_lens, signed: false, io: dict_len_raw)
 
-          dict_data_bytes = CompressionChunkCodec.compress_stream(dict_data_raw.to_slice, comp, bsize)
-          dict_len_bytes = CompressionChunkCodec.compress_stream(dict_len_raw.to_slice, comp, bsize)
+          dd_io = IO::Memory.new(dict_data_raw.bytesize + 16)
+          CompressionChunkCodec.write_compressed_chunks(dd_io, dict_data_raw.to_slice, comp, bsize, sc)
+          dict_data_bytes = dd_io.to_slice
+
+          dl_io = IO::Memory.new(dict_len_raw.bytesize + 16)
+          CompressionChunkCodec.write_compressed_chunks(dl_io, dict_len_raw.to_slice, comp, bsize, sc)
+          dict_len_bytes = dl_io.to_slice
 
           data_io = IO::Memory.new
+          raw_idx = IO::Memory.new(stride)
+          idx_cursor = 0
           num_rgs.times do |rg|
-            rg_start = rg * stride
-            rg_len = Math.min(stride, n_rows - rg_start)
             positions = [] of UInt64
             if ppos = present_positions
               positions.concat(ppos[rg])
             end
             record_stream_pos(positions, comp, data_io.size.to_u64, is_rle: true)
 
-            indices = Array(Int64).new(rg_len)
-            min_s : String? = nil
-            max_s : String? = nil
-            sum_len = 0_i64
-            rg_has_null = false
-
-            rg_len.times do |k|
-              idx = rg_start + k
-              if arr.null?(idx)
-                rg_has_null = true
-              else
-                s = String.new(arr.raw_bytes(idx))
-                indices << dict_map[s].to_i64
-                min_s = min_s.nil? || s < min_s ? s : min_s
-                max_s = max_s.nil? || s > max_s ? s : max_s
-                sum_len &+= s.bytesize.to_i64
-              end
+            rg_count = rg_idx_counts[rg]
+            raw_idx.clear
+            if rg_count > 0
+              IntegerRleV2.encode(all_indices[idx_cursor, rg_count], signed: false, io: raw_idx)
+              idx_cursor += rg_count
             end
+            CompressionChunkCodec.write_compressed_chunks(data_io, raw_idx.to_slice, comp, bsize, sc)
 
-            raw_idx = IO::Memory.new
-            IntegerRleV2.encode(indices, signed: false, io: raw_idx)
-            CompressionChunkCodec.write_compressed_chunks(data_io, raw_idx.to_slice, comp, bsize)
-
-            rg_stat = ColumnStatistics.new(
-              number_of_values: indices.size.to_u64,
-              string_statistics: indices.empty? ? nil : StringStatistics.new(min_s, max_s, sum_len),
-              has_null: rg_has_null,
-            )
+            rg_stat = rg_stats_dict[rg]
             stripe_stat.merge!(rg_stat)
             ri_entries << RowIndexEntry.new(positions, rg_stat)
           end
@@ -796,7 +1073,7 @@ module Arrow
           out_streams << {StreamInfo.new(StreamKind::DictionaryData, col_id, dict_data_bytes.size.to_u64), dict_data_bytes}
           out_streams << {StreamInfo.new(StreamKind::Length, col_id, dict_len_bytes.size.to_u64), dict_len_bytes}
           {
-            ColumnEncoding.new(ColumnEncodingKind::DictionaryV2, dict_values.size.to_u32),
+            ColumnEncoding.new(ColumnEncodingKind::DictionaryV2, dict_size.to_u32),
             stripe_stat,
             RowIndex.new(ri_entries),
             out_streams,
@@ -805,6 +1082,13 @@ module Arrow
           # DIRECT_V2: DATA (raw UTF-8 bytes) + LENGTH (RLEv2 unsigned byte lengths)
           data_io = IO::Memory.new
           len_io = IO::Memory.new
+          raw_buf = Bytes.new(stride * 32)
+          raw_ptr = raw_buf.to_unsafe
+          raw_cap = raw_buf.size
+          raw_len_io = IO::Memory.new(stride * 2)
+          lens = Slice(Int64).new(stride)
+          lens_ptr = lens.to_unsafe
+
           num_rgs.times do |rg|
             rg_start = rg * stride
             rg_len = Math.min(stride, n_rows - rg_start)
@@ -815,36 +1099,66 @@ module Arrow
             record_stream_pos(positions, comp, data_io.size.to_u64, is_rle: false)
             record_stream_pos(positions, comp, len_io.size.to_u64, is_rle: true)
 
-            raw_bytes_io = IO::Memory.new
-            lens = Array(Int64).new(rg_len)
-            min_s : String? = nil
-            max_s : String? = nil
+            raw_pos = 0
+            lens_c = 0
+            has_val = false
+            min_ptr = Pointer(UInt8).null
+            min_len = 0
+            max_ptr = Pointer(UInt8).null
+            max_len = 0
             sum_len = 0_i64
             rg_has_null = false
 
             rg_len.times do |k|
               idx = rg_start + k
-              if arr.null?(idx)
-                rg_has_null = true
-              else
-                b = arr.raw_bytes(idx)
-                raw_bytes_io.write(b) unless b.empty?
-                lens << b.size.to_i64
-                s = String.new(b)
-                min_s = min_s.nil? || s < min_s ? s : min_s
-                max_s = max_s.nil? || s > max_s ? s : max_s
-                sum_len &+= b.size.to_i64
+              if has_nulls
+                is_valid = v_aligned ? (((v_bytes[idx >> 3] >> (idx & 7)) & 1_u8) != 0_u8) : arr.valid?(idx)
+                unless is_valid
+                  rg_has_null = true
+                  next
+                end
+              end
+              vp = vptr + idx
+              slen = vp.value.length
+              src = if slen <= Arrow::StringView::INLINE_MAX_LEN
+                      vp.as(Pointer(UInt8)) + 4
+                    else
+                      bptrs[vp.value.buffer_index] + vp.value.buffer_offset
+                    end
+              if slen > 0
+                if raw_pos + slen > raw_cap
+                  new_cap = Math.max(raw_cap * 2, raw_pos + slen)
+                  nb = Bytes.new(new_cap)
+                  Intrinsics.memcpy(nb.to_unsafe.as(Void*), raw_ptr.as(Void*), raw_pos.to_u64, false) if raw_pos > 0
+                  raw_buf = nb
+                  raw_ptr = nb.to_unsafe
+                  raw_cap = new_cap
+                end
+                Intrinsics.memcpy((raw_ptr + raw_pos).as(Void*), src.as(Void*), slen.to_u64, false)
+                raw_pos += slen
+              end
+              lens_ptr[lens_c] = slen.to_i64
+              lens_c += 1
+              sum_len &+= slen.to_i64
+              if !has_val
+                min_ptr = src; min_len = slen
+                max_ptr = src; max_len = slen
+                has_val = true
+              elsif compare_raw_bytes(src, slen, min_ptr, min_len) < 0
+                min_ptr = src; min_len = slen
+              elsif compare_raw_bytes(src, slen, max_ptr, max_len) > 0
+                max_ptr = src; max_len = slen
               end
             end
 
-            CompressionChunkCodec.write_compressed_chunks(data_io, raw_bytes_io.to_slice, comp, bsize)
-            raw_len_io = IO::Memory.new
-            IntegerRleV2.encode(lens, signed: false, io: raw_len_io)
-            CompressionChunkCodec.write_compressed_chunks(len_io, raw_len_io.to_slice, comp, bsize)
+            CompressionChunkCodec.write_compressed_chunks(data_io, Bytes.new(raw_ptr, raw_pos), comp, bsize, sc)
+            raw_len_io.clear
+            IntegerRleV2.encode(lens[0, lens_c], signed: false, io: raw_len_io)
+            CompressionChunkCodec.write_compressed_chunks(len_io, raw_len_io.to_slice, comp, bsize, sc)
 
             rg_stat = ColumnStatistics.new(
-              number_of_values: lens.size.to_u64,
-              string_statistics: lens.empty? ? nil : StringStatistics.new(min_s, max_s, sum_len),
+              number_of_values: lens_c.to_u64,
+              string_statistics: has_val ? StringStatistics.new(String.new(Bytes.new(min_ptr, min_len)), String.new(Bytes.new(max_ptr, max_len)), sum_len) : nil,
               has_null: rg_has_null,
             )
             stripe_stat.merge!(rg_stat)
@@ -940,6 +1254,37 @@ module Arrow
         }
       end
 
+      # Fast byte-aligned LSB-to-MSB bitmap conversion for PRESENT / Boolean streams.
+      private def encode_continuous_boolean_stream_from_lsb_bitmap(
+        lsb_ptr : Pointer(UInt8),
+        total_bits : Int32,
+        rg_bit_starts : Array(Int32),
+        comp : CompressionKind,
+        bsize : Int32,
+      ) : {Bytes, Array(Array(UInt64))}
+        if total_bits == 0
+          empty_pos = comp.none? ? [0_u64, 0_u64, 0_u64] : [0_u64, 0_u64, 0_u64, 0_u64]
+          return {Bytes.empty, Array(Array(UInt64)).new(rg_bit_starts.size) { empty_pos.dup }}
+        end
+
+        num_bytes = (total_bits + 7) >> 3
+        packed = Bytes.new(num_bytes)
+        pp = packed.to_unsafe
+        rev = BooleanRle::BIT_REVERSE_TABLE.to_unsafe
+        i = 0
+        while i < num_bytes
+          pp[i] = rev[lsb_ptr[i]]
+          i += 1
+        end
+        rem = total_bits & 7
+        if rem != 0
+          # Clear trailing unused low bits (MSB-first)
+          pp[num_bytes - 1] &= (~((1_u32 << (8 - rem)) - 1_u32)).to_u8!
+        end
+
+        encode_packed_boolean_bytes(packed, total_bits, rg_bit_starts, comp, bsize)
+      end
+
       # Encodes a stripe-wide continuous `BooleanRle` stream (for `PRESENT` or `Boolean` `DATA`),
       # computing exact Apache ORC v1 spec `RowIndexEntry.positions` for each row group:
       # - compressed: `[chunk_offset, decompressed_offset, byte_rle_offset, bit_offset]`
@@ -964,12 +1309,23 @@ module Arrow
           end
         end
 
-        raw_io = IO::Memory.new(num_bytes + 8)
+        encode_packed_boolean_bytes(packed, total_bits, rg_bit_starts, comp, bsize)
+      end
+
+      private def encode_packed_boolean_bytes(
+        packed : Bytes,
+        total_bits : Int32,
+        rg_bit_starts : Array(Int32),
+        comp : CompressionKind,
+        bsize : Int32,
+      ) : {Bytes, Array(Array(UInt64))}
+        sc = comp.none? ? nil : acquire_comp_scratch
+        raw_io = IO::Memory.new(packed.size + 8)
         runs = ByteRle.encode_tracked(packed, raw_io)
         raw_bytes = raw_io.to_slice
 
         comp_io = IO::Memory.new(raw_bytes.size + 16)
-        chunks = CompressionChunkCodec.write_compressed_chunks_tracked(comp_io, raw_bytes, comp, bsize)
+        chunks = CompressionChunkCodec.write_compressed_chunks_tracked(comp_io, raw_bytes, comp, bsize, sc)
         comp_bytes = comp_io.to_slice
 
         positions_per_rg = Array(Array(UInt64)).new(rg_bit_starts.size)

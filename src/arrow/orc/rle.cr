@@ -741,6 +741,8 @@ module Arrow
         # Check span fits in UInt64 safely
         span = (max_v.to_i128 - min_v.to_i128)
         return false if span < 0 || span > Int64::MAX.to_i128
+        # Early exit: if max value needs <= 4 bits (span < 16), p100 - bw can never be >= 4 since bw >= 1
+        return false if !force && span < 16_i128
 
         # Compute bit lengths of (v - min_v)
         bit_hist = StaticArray(Int32, 65).new(0)
@@ -1391,18 +1393,58 @@ module Arrow
 
       private def pack_bits(io : IO, bw : Int32, count : Int32, & : Int32 -> UInt64) : Nil
         return if count == 0 || bw == 0
+        out_buf = uninitialized StaticArray(UInt8, 4096)
+        ob = out_buf.to_unsafe
+        ob_pos = 0
         acc = 0_u64
         bits_in_acc = 0
         mask = bw >= 64 ? UInt64::MAX : ((1_u64 << bw) - 1_u64)
 
-        count.times do |k|
-          v = (yield k) & mask
-          if bw == 64
-            8.times do |j|
-              io.write_byte(((v >> (56 - j * 8)) & 0xFF_u64).to_u8)
+        if bw == 64
+          count.times do |k|
+            v = yield k
+            if ob_pos + 8 > 4096
+              io.write(Bytes.new(ob, ob_pos))
+              ob_pos = 0
             end
-          else
-            # Write bits MSB-first in chunks <= 56 bits so `acc` never overflows UInt64
+            8.times do |j|
+              ob[ob_pos] = ((v >> (56 - j * 8)) & 0xFF_u64).to_u8
+              ob_pos += 1
+            end
+          end
+        elsif bw == 8
+          count.times do |k|
+            if ob_pos == 4096
+              io.write(Bytes.new(ob, ob_pos))
+              ob_pos = 0
+            end
+            ob[ob_pos] = ((yield k) & 0xFF_u64).to_u8
+            ob_pos += 1
+          end
+        elsif bw == 4
+          pairs = count >> 1
+          p = 0
+          while p < pairs
+            k = p << 1
+            if ob_pos == 4096
+              io.write(Bytes.new(ob, ob_pos))
+              ob_pos = 0
+            end
+            ob[ob_pos] = ((((yield k) & 0x0F_u64) << 4) | ((yield(k + 1)) & 0x0F_u64)).to_u8
+            ob_pos += 1
+            p += 1
+          end
+          if (count & 1) != 0
+            if ob_pos == 4096
+              io.write(Bytes.new(ob, ob_pos))
+              ob_pos = 0
+            end
+            ob[ob_pos] = (((yield(count - 1)) & 0x0F_u64) << 4).to_u8
+            ob_pos += 1
+          end
+        else
+          count.times do |k|
+            v = (yield k) & mask
             rem_bits = bw
             while rem_bits > 0
               space = 64 - bits_in_acc
@@ -1414,16 +1456,27 @@ module Arrow
               rem_bits -= take
               while bits_in_acc >= 8
                 bits_in_acc -= 8
-                io.write_byte(((acc >> bits_in_acc) & 0xFF_u64).to_u8)
+                if ob_pos == 4096
+                  io.write(Bytes.new(ob, ob_pos))
+                  ob_pos = 0
+                end
+                ob[ob_pos] = ((acc >> bits_in_acc) & 0xFF_u64).to_u8
+                ob_pos += 1
                 acc &= (bits_in_acc == 0 ? 0_u64 : ((1_u64 << bits_in_acc) - 1_u64))
               end
             end
           end
+          if bits_in_acc > 0
+            if ob_pos == 4096
+              io.write(Bytes.new(ob, ob_pos))
+              ob_pos = 0
+            end
+            ob[ob_pos] = ((acc << (8 - bits_in_acc)) & 0xFF_u64).to_u8
+            ob_pos += 1
+          end
         end
 
-        if bits_in_acc > 0
-          io.write_byte(((acc << (8 - bits_in_acc)) & 0xFF_u64).to_u8)
-        end
+        io.write(Bytes.new(ob, ob_pos)) if ob_pos > 0
       end
     end
 

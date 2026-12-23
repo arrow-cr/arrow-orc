@@ -1,16 +1,29 @@
 require "compress/deflate"
+require "sync"
 require "arrow-array"
 require "./proto"
 
 module Arrow
   module ORC
+    @[Link("z")]
+    private lib LibOrcZ
+      fun inflateReset(stream : LibZ::ZStream*) : LibZ::Error
+    end
+
     # Pure-Crystal Snappy block compressor/decompressor for ORC `SNAPPY` chunks.
     module SnappyCodec
       extend self
 
-      HASH_BITS       = 14
-      HASH_SIZE       = 1 << HASH_BITS
-      MAX_COPY_OFFSET = 65_535
+      HASH_BITS          = 14
+      HASH_SIZE          = 1 << HASH_BITS
+      MAX_BLOCK_SIZE     = 65_536
+      INPUT_MARGIN_BYTES =     15
+      MAX_COPY_OFFSET    = 65_535
+
+      @[AlwaysInline]
+      def max_compressed_length(src_size : Int32) : Int32
+        32 + src_size + (src_size // 6)
+      end
 
       # Reads the uncompressed byte length from a Snappy block header without decompressing.
       @[AlwaysInline]
@@ -154,107 +167,275 @@ module Arrow
       end
 
       def compress(src : Bytes) : Bytes
-        io = IO::Memory.new(src.size + 32)
-        write_uvarint(io, src.size.to_u64)
-        return io.to_slice if src.empty?
+        dst = Bytes.new(max_compressed_length(src.size))
+        written = compress_into(src, dst.to_unsafe)
+        dst[0, written]
+      end
 
+      def compress_into(
+        src : Bytes,
+        dst_ptr : Pointer(UInt8),
+        hash_table : Slice(UInt16)? = nil,
+      ) : Int32
         n = src.size
-        if n < 8
-          emit_literal(io, src)
-          return io.to_slice
+        d = write_uvarint_ptr(dst_ptr, n.to_u64)
+        return (d - dst_ptr).to_i32 if n == 0
+
+        s = src.to_unsafe
+        if n < 16
+          d = emit_literal_slow(d, s, n)
+          return (d - dst_ptr).to_i32
         end
 
-        table = Slice(Int32).new(HASH_SIZE, -1)
-        ip = 0
-        next_emit = 0
-        ip_limit = n - 4
+        table_ptr = if ht = hash_table
+                      ht.to_unsafe
+                    else
+                      first_block = n < MAX_BLOCK_SIZE ? n : MAX_BLOCK_SIZE
+                      ht_bits = 8
+                      while ht_bits < HASH_BITS && (1 << ht_bits) < first_block
+                        ht_bits += 1
+                      end
+                      Slice(UInt16).new(1 << ht_bits, 0_u16).to_unsafe
+                    end
 
-        while ip <= ip_limit
-          h = hash4(src, ip)
-          candidate = table[h]
-          table[h] = ip
-
-          if candidate >= 0 && (ip - candidate) <= MAX_COPY_OFFSET &&
-             src[candidate] == src[ip] &&
-             src[candidate + 1] == src[ip + 1] &&
-             src[candidate + 2] == src[ip + 2] &&
-             src[candidate + 3] == src[ip + 3]
-            emit_literal(io, src[next_emit, ip - next_emit]) if ip > next_emit
-            match_len = 4
-            while ip + match_len < n && src[candidate + match_len] == src[ip + match_len]
-              match_len += 1
-            end
-            emit_copy(io, ip - candidate, match_len)
-            ip += match_len
-            next_emit = ip
-            table[hash4(src, ip - 1)] = ip - 1 if ip <= ip_limit
-          else
-            ip += 1
-          end
+        offset = 0
+        while offset < n
+          rem = n - offset
+          block_len = rem > MAX_BLOCK_SIZE ? MAX_BLOCK_SIZE : rem
+          d = compress_fragment(s + offset, block_len, d, table_ptr)
+          offset += block_len
         end
 
-        emit_literal(io, src[next_emit, n - next_emit]) if next_emit < n
-        io.to_slice
+        (d - dst_ptr).to_i32
       end
 
       @[AlwaysInline]
-      private def hash4(src : Bytes, pos : Int32) : Int32
-        v = src[pos].to_u32 |
-            (src[pos + 1].to_u32 << 8) |
-            (src[pos + 2].to_u32 << 16) |
-            (src[pos + 3].to_u32 << 24)
-        ((v &* 0x1e35a7bd_u32) >> (32 - HASH_BITS)).to_i32
+      private def hash_u32(v : UInt32, shift : Int32) : Int32
+        ((v &* 0x1e35a7bd_u32) >> shift).to_i32
       end
 
-      private def emit_literal(io : IO, lit : Bytes) : Nil
-        len = lit.size
-        return if len == 0
-        n = len - 1
-        if n < 60
-          io.write_byte((n << 2).to_u8)
-        elsif n < (1 << 8)
-          io.write_byte((60 << 2).to_u8)
-          io.write_byte(n.to_u8)
-        elsif n < (1 << 16)
-          io.write_byte((61 << 2).to_u8)
-          io.write_byte((n & 0xFF).to_u8)
-          io.write_byte(((n >> 8) & 0xFF).to_u8)
-        elsif n < (1 << 24)
-          io.write_byte((62 << 2).to_u8)
-          io.write_byte((n & 0xFF).to_u8)
-          io.write_byte(((n >> 8) & 0xFF).to_u8)
-          io.write_byte(((n >> 16) & 0xFF).to_u8)
-        else
-          io.write_byte((63 << 2).to_u8)
-          io.write_bytes(n.to_u32, IO::ByteFormat::LittleEndian)
+      private def compress_fragment(
+        s : Pointer(UInt8),
+        n : Int32,
+        d : Pointer(UInt8),
+        table_ptr : Pointer(UInt16),
+      ) : Pointer(UInt8)
+        return emit_literal_slow(d, s, n) if n < 16
+
+        ht_bits = 8
+        while ht_bits < HASH_BITS && (1 << ht_bits) < n
+          ht_bits += 1
         end
-        io.write(lit)
+        ht_size = 1 << ht_bits
+        shift = 32 - ht_bits
+        Intrinsics.memset(table_ptr.as(Void*), 0_u8, (ht_size << 1).to_u64, false)
+
+        ip_limit = n - INPUT_MARGIN_BYTES
+        ip = 1
+        next_emit = 0
+        cur_u32 = load_u32_le(s + 1)
+        next_hash = hash_u32(cur_u32, shift)
+
+        loop do
+          skip = 32
+          candidate = 0
+          found = false
+
+          loop do
+            ip_next = ip &+ (skip >> 5)
+            skip &+= 1
+            break if ip_next > ip_limit
+
+            next_u32 = load_u32_le(s + ip_next)
+            h = next_hash
+            next_hash = hash_u32(next_u32, shift)
+            candidate = table_ptr[h].to_i32
+            table_ptr[h] = ip.to_u16!
+            if load_u32_le(s + candidate) == cur_u32
+              found = true
+              break
+            end
+            ip = ip_next
+            cur_u32 = next_u32
+          end
+
+          break unless found
+
+          if ip > next_emit
+            d = emit_literal_fast(d, s + next_emit, ip &- next_emit)
+          end
+
+          done_block = false
+          loop do
+            base_ip = ip
+            match_len = extend_match(s, candidate, ip, n)
+            ip &+= match_len
+            next_emit = ip
+            d = emit_copy_ptr(d, base_ip &- candidate, match_len)
+            if ip >= ip_limit
+              done_block = true
+              break
+            end
+
+            x = load_u64_le(s + (ip &- 1))
+            prev_u32 = x.to_u32!
+            curr_u32 = (x >> 8).to_u32!
+            table_ptr[hash_u32(prev_u32, shift)] = (ip &- 1).to_u16!
+            h = hash_u32(curr_u32, shift)
+            candidate = table_ptr[h].to_i32
+            table_ptr[h] = ip.to_u16!
+            if load_u32_le(s + candidate) != curr_u32
+              ip &+= 1
+              cur_u32 = (x >> 16).to_u32!
+              next_hash = hash_u32(cur_u32, shift)
+              break
+            end
+          end
+
+          break if done_block
+        end
+
+        if next_emit < n
+          d = emit_literal_slow(d, s + next_emit, n - next_emit)
+        end
+        d
       end
 
-      private def emit_copy(io : IO, offset : Int32, length : Int32) : Nil
+      @[AlwaysInline]
+      private def load_u32_le(ptr : Pointer(UInt8)) : UInt32
+        v = 0_u32
+        Intrinsics.memcpy(pointerof(v).as(Void*), ptr.as(Void*), 4_u64, false)
+        v
+      end
+
+      @[AlwaysInline]
+      private def load_u64_le(ptr : Pointer(UInt8)) : UInt64
+        v = 0_u64
+        Intrinsics.memcpy(pointerof(v).as(Void*), ptr.as(Void*), 8_u64, false)
+        v
+      end
+
+      @[AlwaysInline]
+      private def extend_match(s : Pointer(UInt8), cand : Int32, ip : Int32, n : Int32) : Int32
+        p1 = s + cand + 4
+        p2 = s + ip + 4
+        limit = s + n
+        while p2 + 8 <= limit
+          diff = load_u64_le(p1) ^ load_u64_le(p2)
+          if diff != 0_u64
+            return ((p2 - (s + ip)) + (diff.trailing_zeros_count >> 3)).to_i32
+          end
+          p1 += 8
+          p2 += 8
+        end
+        while p2 < limit && p1.value == p2.value
+          p1 += 1
+          p2 += 1
+        end
+        (p2 - (s + ip)).to_i32
+      end
+
+      @[AlwaysInline]
+      private def emit_literal_fast(d : Pointer(UInt8), src : Pointer(UInt8), len : Int32) : Pointer(UInt8)
+        n = len &- 1
+        if n < 60
+          d.value = (n << 2).to_u8!
+          d += 1
+          if len <= 16
+            Intrinsics.memcpy(d.as(Void*), src.as(Void*), 8_u64, false)
+            Intrinsics.memcpy((d + 8).as(Void*), (src + 8).as(Void*), 8_u64, false) if len > 8
+            return d + len
+          end
+        else
+          d = emit_literal_header(d, n)
+        end
+        Intrinsics.memcpy(d.as(Void*), src.as(Void*), len.to_u64, false)
+        d + len
+      end
+
+      @[AlwaysInline]
+      private def emit_literal_slow(d : Pointer(UInt8), src : Pointer(UInt8), len : Int32) : Pointer(UInt8)
+        return d if len == 0
+        n = len &- 1
+        if n < 60
+          d.value = (n << 2).to_u8!
+          d += 1
+        else
+          d = emit_literal_header(d, n)
+        end
+        Intrinsics.memcpy(d.as(Void*), src.as(Void*), len.to_u64, false)
+        d + len
+      end
+
+      @[AlwaysInline]
+      private def emit_literal_header(d : Pointer(UInt8), n : Int32) : Pointer(UInt8)
+        if n < (1 << 8)
+          d[0] = (60 << 2).to_u8
+          d[1] = n.to_u8
+          d + 2
+        elsif n < (1 << 16)
+          d[0] = (61 << 2).to_u8
+          d[1] = (n & 0xFF).to_u8
+          d[2] = ((n >> 8) & 0xFF).to_u8
+          d + 3
+        elsif n < (1 << 24)
+          d[0] = (62 << 2).to_u8
+          d[1] = (n & 0xFF).to_u8
+          d[2] = ((n >> 8) & 0xFF).to_u8
+          d[3] = ((n >> 16) & 0xFF).to_u8
+          d + 4
+        else
+          d[0] = (63 << 2).to_u8
+          u32 = n.to_u32
+          Intrinsics.memcpy((d + 1).as(Void*), pointerof(u32).as(Void*), 4_u64, false)
+          d + 5
+        end
+      end
+
+      @[AlwaysInline]
+      private def emit_copy_ptr(d : Pointer(UInt8), offset : Int32, length : Int32) : Pointer(UInt8)
         rem = length
         while rem >= 68
-          emit_copy_2(io, offset, 64)
+          d[0] = (2_u8 | (63_u8 << 2))
+          d[1] = (offset & 0xFF).to_u8
+          d[2] = ((offset >> 8) & 0xFF).to_u8
+          d += 3
           rem -= 64
         end
         if rem > 64
-          emit_copy_2(io, offset, 60)
+          d[0] = (2_u8 | (59_u8 << 2))
+          d[1] = (offset & 0xFF).to_u8
+          d[2] = ((offset >> 8) & 0xFF).to_u8
+          d += 3
           rem -= 60
         end
         if rem >= 4 && rem <= 11 && offset < 2048
-          tag = 1_u8 | (((rem - 4) << 2).to_u8) | (((offset >> 8) << 5).to_u8)
-          io.write_byte(tag)
-          io.write_byte((offset & 0xFF).to_u8)
+          d[0] = (1_u8 | (((rem &- 4) << 2).to_u8) | (((offset >> 8) << 5).to_u8))
+          d[1] = (offset & 0xFF).to_u8
+          d + 2
         else
-          emit_copy_2(io, offset, rem)
+          d[0] = (2_u8 | (((rem &- 1) << 2).to_u8))
+          d[1] = (offset & 0xFF).to_u8
+          d[2] = ((offset >> 8) & 0xFF).to_u8
+          d + 3
         end
       end
 
-      private def emit_copy_2(io : IO, offset : Int32, length : Int32) : Nil
-        tag = 2_u8 | (((length - 1) << 2).to_u8)
-        io.write_byte(tag)
-        io.write_byte((offset & 0xFF).to_u8)
-        io.write_byte(((offset >> 8) & 0xFF).to_u8)
+      @[AlwaysInline]
+      private def write_uvarint_ptr(d : Pointer(UInt8), v : UInt64) : Pointer(UInt8)
+        n = v
+        p = d
+        loop do
+          b = (n & 0x7F_u64).to_u8
+          n >>= 7
+          if n != 0_u64
+            p.value = b | 0x80_u8
+            p += 1
+          else
+            p.value = b
+            return p + 1
+          end
+        end
       end
 
       @[AlwaysInline]
@@ -272,17 +453,138 @@ module Arrow
           raise FormatError.new("Snappy varint overflow") if shift >= 64
         end
       end
+    end
 
-      private def write_uvarint(io : IO, v : UInt64) : Nil
-        n = v
-        loop do
-          b = (n & 0x7F_u64).to_u8
-          n >>= 7
-          if n != 0_u64
-            io.write_byte(b | 0x80_u8)
+    # Reusable thread-safe scratch pool for ORC Snappy/Zlib compression & decompression.
+    class CompressionScratch
+      MAX_POOLED = 16
+      @@mutex = Sync::Mutex.new
+      @@pool = [] of CompressionScratch
+
+      property snappy_ht : Slice(UInt16)? = nil
+      property comp_buf : Bytes = Bytes.empty
+      @z_def_init : Bool = false
+      @z_def : LibZ::ZStream = LibZ::ZStream.new
+      @z_inf_init : Bool = false
+      @z_inf : LibZ::ZStream = LibZ::ZStream.new
+
+      def self.acquire : CompressionScratch
+        @@mutex.synchronize { @@pool.pop? } || new
+      end
+
+      def release : Nil
+        @comp_buf = Bytes.empty if @comp_buf.size > 4 * 1024 * 1024
+        kept = @@mutex.synchronize do
+          if @@pool.size < MAX_POOLED
+            @@pool << self
+            true
           else
-            io.write_byte(b)
-            break
+            false
+          end
+        end
+        unless kept
+          finalize_streams
+        end
+      end
+
+      def finalize
+        finalize_streams
+      end
+
+      private def finalize_streams : Nil
+        if @z_def_init
+          LibZ.deflateEnd(pointerof(@z_def))
+          @z_def_init = false
+        end
+        if @z_inf_init
+          LibZ.inflateEnd(pointerof(@z_inf))
+          @z_inf_init = false
+        end
+      end
+
+      def compress_snappy(raw : Bytes) : Bytes
+        bound = SnappyCodec.max_compressed_length(raw.size)
+        if @comp_buf.size < bound
+          @comp_buf = Bytes.new(Math.max(bound, @comp_buf.size * 2))
+        end
+        ht = @snappy_ht ||= Slice(UInt16).new(SnappyCodec::HASH_SIZE, 0_u16)
+        written = SnappyCodec.compress_into(raw, @comp_buf.to_unsafe, ht)
+        @comp_buf[0, written]
+      end
+
+      def compress_zlib(raw : Bytes) : Bytes
+        unless @z_def_init
+          @z_def = LibZ::ZStream.new
+          err = LibZ.deflateInit2(
+            pointerof(@z_def),
+            1, # Z_BEST_SPEED: RFC-1951 compliant, avoids zlib lvl-6 pathological float64 hash chains
+            LibZ::Z_DEFLATED,
+            -LibZ::MAX_BITS,
+            LibZ::DEF_MEM_LEVEL,
+            0,
+            LibZ.zlibVersion,
+            sizeof(LibZ::ZStream),
+          )
+          raise FormatError.new("ORC zlib deflateInit2 failed: #{err}") unless err.ok?
+          @z_def_init = true
+        else
+          err = LibZ.deflateReset(pointerof(@z_def))
+          raise FormatError.new("ORC zlib deflateReset failed: #{err}") unless err.ok?
+        end
+
+        bound = raw.size + (raw.size >> 8) + 64
+        if @comp_buf.size < bound
+          @comp_buf = Bytes.new(Math.max(bound, @comp_buf.size * 2))
+        end
+
+        @z_def.next_in = raw.to_unsafe
+        @z_def.avail_in = raw.size.to_u32
+        @z_def.next_out = @comp_buf.to_unsafe
+        @z_def.avail_out = @comp_buf.size.to_u32
+
+        res = LibZ.deflate(pointerof(@z_def), LibZ::Flush::FINISH)
+        unless res.stream_end?
+          raise FormatError.new("ORC zlib deflate failed: #{res}")
+        end
+        @comp_buf[0, @z_def.total_out.to_i32]
+      end
+
+      def decompress_zlib_into(compressed : Bytes, io : IO::Memory) : Nil
+        return if compressed.empty?
+        unless @z_inf_init
+          @z_inf = LibZ::ZStream.new
+          err = LibZ.inflateInit2(
+            pointerof(@z_inf),
+            -LibZ::MAX_BITS,
+            LibZ.zlibVersion,
+            sizeof(LibZ::ZStream),
+          )
+          raise FormatError.new("ORC zlib inflateInit2 failed: #{err}") unless err.ok?
+          @z_inf_init = true
+        else
+          err = LibOrcZ.inflateReset(pointerof(@z_inf))
+          raise FormatError.new("ORC zlib inflateReset failed: #{err}") unless err.ok?
+        end
+
+        out_cap = Math.max(262_144, compressed.size * 4)
+        if @comp_buf.size < out_cap
+          @comp_buf = Bytes.new(out_cap)
+        end
+
+        @z_inf.next_in = compressed.to_unsafe
+        @z_inf.avail_in = compressed.size.to_u32
+
+        loop do
+          @z_inf.next_out = @comp_buf.to_unsafe
+          @z_inf.avail_out = @comp_buf.size.to_u32
+          res = LibZ.inflate(pointerof(@z_inf), LibZ::Flush::NO_FLUSH)
+          produced = @comp_buf.size - @z_inf.avail_out.to_i32
+          io.write(@comp_buf[0, produced]) if produced > 0
+          break if res.stream_end?
+          if res.ok? || res.buf_error?
+            break if @z_inf.avail_in == 0 && produced == 0
+          else
+            raise FormatError.new("ORC zlib inflate failed: #{res}")
           end
         end
       end
@@ -326,26 +628,33 @@ module Arrow
         raw : Bytes,
         kind : CompressionKind,
         block_size : Int32 = DEFAULT_BLOCK_SIZE,
+        scratch : CompressionScratch? = nil,
       ) : Nil
         if kind.none?
           io.write(raw) unless raw.empty?
           return
         end
 
-        pos = 0
-        n = raw.size
-        while pos < n
-          chunk_len = Math.min(block_size, n - pos)
-          slice = raw[pos, chunk_len]
-          compressed = compress_block(slice, kind)
-          if compressed.size < slice.size
-            write_chunk_header(io, compressed.size, original: false)
-            io.write(compressed)
-          else
-            write_chunk_header(io, slice.size, original: true)
-            io.write(slice)
+        owned = scratch.nil?
+        sc = scratch || CompressionScratch.acquire
+        begin
+          pos = 0
+          n = raw.size
+          while pos < n
+            chunk_len = Math.min(block_size, n - pos)
+            slice = raw[pos, chunk_len]
+            compressed = compress_block_with_scratch(slice, kind, sc)
+            if compressed.size < slice.size
+              write_chunk_header(io, compressed.size, original: false)
+              io.write(compressed)
+            else
+              write_chunk_header(io, slice.size, original: true)
+              io.write(slice)
+            end
+            pos += chunk_len
           end
-          pos += chunk_len
+        ensure
+          sc.release if owned
         end
       end
 
@@ -356,6 +665,7 @@ module Arrow
         raw : Bytes,
         kind : CompressionKind,
         block_size : Int32 = DEFAULT_BLOCK_SIZE,
+        scratch : CompressionScratch? = nil,
       ) : Array(ChunkPos)
         chunks = [] of ChunkPos
         if kind.none?
@@ -366,24 +676,30 @@ module Arrow
           return chunks
         end
 
-        pos = 0
-        n = raw.size
-        while pos < n
-          comp_start = io.size
-          chunk_len = Math.min(block_size, n - pos)
-          slice = raw[pos, chunk_len]
-          compressed = compress_block(slice, kind)
-          if compressed.size < slice.size
-            write_chunk_header(io, compressed.size, original: false)
-            io.write(compressed)
-          else
-            write_chunk_header(io, slice.size, original: true)
-            io.write(slice)
+        owned = scratch.nil?
+        sc = scratch || CompressionScratch.acquire
+        begin
+          pos = 0
+          n = raw.size
+          while pos < n
+            comp_start = io.size
+            chunk_len = Math.min(block_size, n - pos)
+            slice = raw[pos, chunk_len]
+            compressed = compress_block_with_scratch(slice, kind, sc)
+            if compressed.size < slice.size
+              write_chunk_header(io, compressed.size, original: false)
+              io.write(compressed)
+            else
+              write_chunk_header(io, slice.size, original: true)
+              io.write(slice)
+            end
+            chunks << ChunkPos.new(pos, pos + chunk_len, comp_start)
+            pos += chunk_len
           end
-          chunks << ChunkPos.new(pos, pos + chunk_len, comp_start)
-          pos += chunk_len
+          chunks
+        ensure
+          sc.release if owned
         end
-        chunks
       end
 
       def decompress_stream(compressed : Bytes, kind : CompressionKind) : Bytes
@@ -400,7 +716,20 @@ module Arrow
         # Fast path: single-chunk stream (avoids IO::Memory allocation and extra memcpy!)
         if 3 + len0 == n
           payload = compressed[3, len0]
-          return is_orig0 ? payload : decompress_block(payload, kind)
+          if is_orig0
+            return payload
+          elsif kind.snappy?
+            return SnappyCodec.decompress(payload)
+          elsif kind.zlib?
+            io = IO::Memory.new(Math.max(64, len0 * 4))
+            sc = CompressionScratch.acquire
+            begin
+              sc.decompress_zlib_into(payload, io)
+            ensure
+              sc.release
+            end
+            return io.to_slice
+          end
         end
 
         # Multi-chunk Snappy fast path: pre-calculate exact uncompressed length and decompress directly
@@ -412,22 +741,29 @@ module Arrow
           return dst
         end
 
-        io = IO::Memory.new(n * 2)
-        pos = 0
-        while pos < n
-          raise FormatError.new("Truncated ORC compression chunk header at offset #{pos}") if pos + 3 > n
-          header = p[pos].to_u32 | (p[pos + 1].to_u32 << 8) | (p[pos + 2].to_u32 << 16)
-          pos += 3
-          is_original = (header & 1_u32) != 0_u32
-          chunk_len = (header >> 1).to_i32
-          raise FormatError.new("Truncated ORC compression chunk payload (#{chunk_len} bytes at #{pos}/#{n})") if pos + chunk_len > n
-          payload = compressed[pos, chunk_len]
-          pos += chunk_len
-          if is_original
-            io.write(payload)
-          else
-            io.write(decompress_block(payload, kind))
+        io = IO::Memory.new(n * 4)
+        sc = CompressionScratch.acquire
+        begin
+          pos = 0
+          while pos < n
+            raise FormatError.new("Truncated ORC compression chunk header at offset #{pos}") if pos + 3 > n
+            header = p[pos].to_u32 | (p[pos + 1].to_u32 << 8) | (p[pos + 2].to_u32 << 16)
+            pos += 3
+            is_original = (header & 1_u32) != 0_u32
+            chunk_len = (header >> 1).to_i32
+            raise FormatError.new("Truncated ORC compression chunk payload (#{chunk_len} bytes at #{pos}/#{n})") if pos + chunk_len > n
+            payload = compressed[pos, chunk_len]
+            pos += chunk_len
+            if is_original
+              io.write(payload)
+            elsif kind.zlib?
+              sc.decompress_zlib_into(payload, io)
+            else
+              io.write(decompress_block(payload, kind))
+            end
           end
+        ensure
+          sc.release
         end
         io.to_slice
       end
@@ -532,18 +868,23 @@ module Arrow
         io.write_byte(((header >> 16) & 0xFF_u32).to_u8)
       end
 
-      private def compress_block(raw : Bytes, kind : CompressionKind) : Bytes
+      private def compress_block_with_scratch(raw : Bytes, kind : CompressionKind, sc : CompressionScratch) : Bytes
         case kind
         when .zlib?
-          buf = IO::Memory.new(Math.max(32, raw.size // 2))
-          Compress::Deflate::Writer.open(buf) do |deflate|
-            deflate.write(raw)
-          end
-          buf.to_slice
+          sc.compress_zlib(raw)
         when .snappy?
-          SnappyCodec.compress(raw)
+          sc.compress_snappy(raw)
         else
           raise UnsupportedError.new("Unsupported ORC compression codec: #{kind}")
+        end
+      end
+
+      private def compress_block(raw : Bytes, kind : CompressionKind) : Bytes
+        sc = CompressionScratch.acquire
+        begin
+          compress_block_with_scratch(raw, kind, sc).dup
+        ensure
+          sc.release
         end
       end
 
