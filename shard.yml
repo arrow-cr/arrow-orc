@@ -14,11 +14,26 @@ dependencies:
   arrow-array:
     github: arrow-cr/arrow-array
     branch: main
+  arrow-predicate:
+    github: arrow-cr/arrow-predicate
+    branch: main
+  arrow-stats:
+    github: arrow-cr/arrow-stats
+    branch: main
+  arrow-file:
+    github: arrow-cr/arrow-file
+    branch: main
   arrow-select:
     github: arrow-cr/arrow-select
     branch: main
   object-store:
     github: object-store-cr/object-store
+    branch: main
+  snappy:
+    github: compress-cr/snappy
+    branch: main
+  deflate:
+    github: compress-cr/deflate
     branch: main
 
 crystal: '>= 1.22.0'

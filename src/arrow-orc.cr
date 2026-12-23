@@ -1,12 +1,18 @@
 require "arrow-array"
+require "arrow-file"
+require "arrow-predicate"
 require "arrow-select"
+require "arrow-stats"
+require "deflate"
 require "object-store"
+require "snappy"
 
 require "./arrow/orc/proto"
 require "./arrow/orc/compression"
 require "./arrow/orc/rle"
 require "./arrow/orc/writer"
 require "./arrow/orc/reader"
+require "./arrow/orc/format"
 
 module Arrow
   module ORC

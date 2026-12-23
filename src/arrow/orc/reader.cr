@@ -1,5 +1,8 @@
 require "arrow-array"
+require "arrow-file"
+require "arrow-predicate"
 require "arrow-select"
+require "arrow-stats"
 require "object-store"
 require "./proto"
 require "./compression"
@@ -7,68 +10,70 @@ require "./rle"
 require "./writer"
 
 module Arrow
+  module Stats
+    # Extend `Arrow::Stats::ReadMetrics` with ORC stripe-level atomic counters so
+    # `Arrow::ORC::ReadMetrics` aliases `Arrow::Stats::ReadMetrics` seamlessly
+    # while tracking both stripe and row-group pruning.
+    class ReadMetrics
+      @stripes_read = Atomic(Int64).new(0_i64)
+      @stripes_pruned = Atomic(Int64).new(0_i64)
+
+      def stripes_read : Int64
+        @stripes_read.get(:relaxed)
+      end
+
+      def stripes_pruned : Int64
+        @stripes_pruned.get(:relaxed)
+      end
+
+      def record_stripes_read(count : Int = 1) : Nil
+        @stripes_read.add(count.to_i64, :relaxed)
+      end
+
+      def record_stripes_pruned(count : Int = 1) : Nil
+        @stripes_pruned.add(count.to_i64, :relaxed)
+      end
+
+      def merge(other : ReadMetrics) : Nil
+        previous_def
+        @stripes_read.add(other.stripes_read, :relaxed)
+        @stripes_pruned.add(other.stripes_pruned, :relaxed)
+      end
+
+      def reset : Nil
+        previous_def
+        @stripes_read.set(0_i64, :relaxed)
+        @stripes_pruned.set(0_i64, :relaxed)
+      end
+    end
+  end
+
   module ORC
-    enum PredicateOp : UInt8
-      Eq
-      Lt
-      Lte
-      Gt
-      Gte
-      IsNull
-      IsNotNull
-    end
+    alias PredicateOp = Arrow::PredicateOp
+    alias PredicateValue = Arrow::PredicateValue
+    alias ColumnPredicate = Arrow::Predicate
+    alias ReadMetrics = Arrow::Stats::ReadMetrics
 
-    alias PredicateValue = Bool | Int64 | Float64 | String | Nil
-
-    # Pure Arrow/ORC column statistics predicate for stripe and row-group pruning.
-    struct ColumnPredicate
-      getter column : String
-      getter op : PredicateOp
-      getter value : PredicateValue
-
-      def initialize(@column : String, @op : PredicateOp, @value : PredicateValue = nil)
-      end
-
-      def self.eq(column : String, value : Bool | Int64 | Float64 | String) : ColumnPredicate
-        new(column, PredicateOp::Eq, value)
-      end
-
-      def self.lt(column : String, value : Int64 | Float64 | String) : ColumnPredicate
-        new(column, PredicateOp::Lt, value)
-      end
-
-      def self.lte(column : String, value : Int64 | Float64 | String) : ColumnPredicate
-        new(column, PredicateOp::Lte, value)
-      end
-
-      def self.gt(column : String, value : Int64 | Float64 | String) : ColumnPredicate
-        new(column, PredicateOp::Gt, value)
-      end
-
-      def self.gte(column : String, value : Int64 | Float64 | String) : ColumnPredicate
-        new(column, PredicateOp::Gte, value)
-      end
-
-      def self.is_null(column : String) : ColumnPredicate
-        new(column, PredicateOp::IsNull, nil)
-      end
-
-      def self.is_not_null(column : String) : ColumnPredicate
-        new(column, PredicateOp::IsNotNull, nil)
-      end
-    end
-
-    # Evaluates pure `ColumnPredicate`s against ORC `ColumnStatistics` to prune
-    # entire stripes AND individual row groups before reading data streams.
+    # Evaluates `Arrow::Predicate`s (including `Compare`, `InList`, `IsNull`,
+    # `IsNotNull`, `And`, `Or`, `Not`, `AlwaysFalse`) against ORC
+    # `ColumnStatistics` via `Arrow::Stats::Pruner` to prune entire stripes and
+    # individual row groups before reading data streams.
     module StatisticsPruner
       extend self
+
+      # Synthetic row count (>= 2) allowing `ColumnStats` to represent all-null
+      # (`null_count == 2`), mixed (`null_count == 1`), and non-null (`null_count == 0`)
+      # uniformly across all columns in a single stripe or row group.
+      private SYNTHETIC_ROW_COUNT = 2_i64
 
       def can_prune_stripe?(
         col_stats : Array(ColumnStatistics),
         schema : Arrow::Schema,
         predicates : Array(ColumnPredicate),
       ) : Bool
-        predicates.any? { |p| predicate_prunes_by_lookup?(schema, p) { |col_idx| col_stats[col_idx + 1]? } }
+        return false if predicates.empty?
+        columns = build_stats_map(schema, predicates) { |col_idx| col_stats[col_idx + 1]? }
+        Arrow::Stats::Pruner.can_prune_all?(predicates, SYNTHETIC_ROW_COUNT, columns, schema: schema)
       end
 
       def can_prune_row_group?(
@@ -76,123 +81,117 @@ module Arrow
         schema : Arrow::Schema,
         predicates : Array(ColumnPredicate),
       ) : Bool
-        predicates.any? { |p| predicate_prunes_by_lookup?(schema, p) { |col_idx| rg_stats[col_idx]? } }
+        return false if predicates.empty?
+        columns = build_stats_map(schema, predicates) { |col_idx| rg_stats[col_idx]? }
+        Arrow::Stats::Pruner.can_prune_all?(predicates, SYNTHETIC_ROW_COUNT, columns, schema: schema)
       end
 
       def filter_column_indices(schema : Arrow::Schema, predicates : Array(ColumnPredicate)) : Array(Int32)
-        indices = Set(Int32).new
-        predicates.each do |p|
-          if idx = schema.index_of?(p.column)
+        col_names = Set(String).new
+        predicates.each(&.collect_columns(col_names))
+        indices = Array(Int32).new(col_names.size)
+        col_names.each do |name|
+          if idx = schema.index_of?(name)
             indices << idx
           end
         end
-        indices.to_a.sort!
+        indices.sort!
+        indices
       end
 
-      private def predicate_prunes_by_lookup?(
+      private def build_stats_map(
         schema : Arrow::Schema,
-        pred : ColumnPredicate,
+        predicates : Array(ColumnPredicate),
         &stats_for_col : Int32 -> ColumnStatistics?
-      ) : Bool
-        col_idx = schema.index_of?(pred.column)
-        return false unless col_idx
-        stats = yield col_idx
-        return false unless stats
-
-        case pred.op
-        when .is_null?
-          !stats.has_null?
-        when .is_not_null?
-          stats.number_of_values == 0_u64
-        else
-          val = pred.value
-          return false if val.nil?
-          return true if stats.number_of_values == 0_u64
-          dt = schema[col_idx].data_type
-          eval_comparison_prune?(stats, dt, val, pred.op)
+      ) : Hash(String, Arrow::Stats::ColumnStats)
+        col_names = Set(String).new
+        predicates.each(&.collect_columns(col_names))
+        columns = Hash(String, Arrow::Stats::ColumnStats).new(initial_capacity: col_names.size)
+        col_names.each do |name|
+          next unless idx = schema.index_of?(name)
+          next unless stats = yield idx
+          columns[name] = to_column_stats(stats, schema[idx].data_type)
         end
+        columns
       end
 
-      private def eval_comparison_prune?(
-        stats : ColumnStatistics,
-        dt : Arrow::DataType,
-        val : Bool | Int64 | Float64 | String,
-        op : PredicateOp,
-      ) : Bool
+      private def to_column_stats(stats : ColumnStatistics, dt : Arrow::DataType) : Arrow::Stats::ColumnStats
+        nv = stats.number_of_values
+        if nv == 0_u64
+          null_count = stats.has_null? ? SYNTHETIC_ROW_COUNT : 0_i64
+          return Arrow::Stats::ColumnStats.new(null_count: null_count)
+        end
+
+        null_count = stats.has_null? ? 1_i64 : 0_i64
+        min_v : Arrow::PredicateValue = nil
+        max_v : Arrow::PredicateValue = nil
+        nan_count = 0_i64
+
         case dt.kind
         when .int8?, .int16?, .int32?, .int64?
-          is = stats.int_statistics
-          return false unless is && is.minimum && is.maximum
-          iv = case val
-               when Int64   then val
-               when Float64 then return false if val.nan? || !val.finite?; val.to_i64
-               else              return false
-               end
-          prune_range?(is.minimum.not_nil!, is.maximum.not_nil!, iv, op)
+          if (is = stats.int_statistics) && (lo = is.minimum) && (hi = is.maximum)
+            min_v = lo
+            max_v = hi
+          end
         when .date32?
-          ds = stats.date_statistics
-          return false unless ds && ds.minimum && ds.maximum
-          return false unless val.is_a?(Int64)
-          prune_range?(ds.minimum.not_nil!.to_i64, ds.maximum.not_nil!.to_i64, val, op)
+          if (ds = stats.date_statistics) && (lo = ds.minimum) && (hi = ds.maximum)
+            min_v = lo
+            max_v = hi
+          end
         when .timestamp?
-          ts = stats.timestamp_statistics
-          return false unless ts && ts.minimum_utc && ts.maximum_utc
-          return false unless val.is_a?(Int64)
-          lit_ms = case dt.time_unit || Arrow::TimeUnit::Nanosecond
-                   when .second?      then val * 1_000_i64
-                   when .millisecond? then val
-                   when .microsecond? then val // 1_000_i64
-                   else                    val // 1_000_000_i64
-                   end
-          min_ms = ts.minimum_utc.not_nil! - 1_i64
-          max_ms = ts.maximum_utc.not_nil! + 1_i64
-          prune_range?(min_ms, max_ms, lit_ms, op)
+          if (ts = stats.timestamp_statistics) && (lo = ts.minimum_utc) && (hi = ts.maximum_utc)
+            lo_ms = lo - 1_i64
+            hi_ms = hi + 1_i64
+            case dt.time_unit || Arrow::TimeUnit::Nanosecond
+            when .second?
+              min_v = (lo_ms >= 0_i64 ? (lo_ms // 1_000_i64) : -((-lo_ms + 999_i64) // 1_000_i64)).to_i128
+              max_v = (hi_ms >= 0_i64 ? ((hi_ms + 999_i64) // 1_000_i64) : -((-hi_ms) // 1_000_i64)).to_i128
+            when .millisecond?
+              min_v = lo_ms.to_i128
+              max_v = hi_ms.to_i128
+            when .microsecond?
+              min_v = lo_ms.to_i128 * 1_000_i128
+              max_v = hi_ms.to_i128 * 1_000_i128
+            else
+              min_v = lo_ms.to_i128 * 1_000_000_i128
+              max_v = hi_ms.to_i128 * 1_000_000_i128
+            end
+          end
         when .float32?, .float64?
-          ds = stats.double_statistics
-          return false unless ds && ds.minimum && ds.maximum
-          min_v = ds.minimum.not_nil!
-          max_v = ds.maximum.not_nil!
-          return false if min_v.nan? || max_v.nan?
-          fv = case val
-               when Float64 then val
-               when Int64   then val.to_f64
-               else              return false
-               end
-          return false if fv.nan?
-          prune_range?(min_v, max_v, fv, op)
+          if (ds = stats.double_statistics) && (lo = ds.minimum) && (hi = ds.maximum)
+            if lo.nan? || hi.nan?
+              nan_count = 1_i64
+            else
+              min_v = lo
+              max_v = hi
+            end
+          end
         when .utf8_view?
-          ss = stats.string_statistics
-          return false unless ss && ss.minimum && ss.maximum
-          return false unless val.is_a?(String)
-          prune_range?(ss.minimum.not_nil!, ss.maximum.not_nil!, val, op)
+          if (ss = stats.string_statistics) && (lo = ss.minimum) && (hi = ss.maximum)
+            min_v = lo
+            max_v = hi
+          end
         when .boolean?
-          bs = stats.bucket_statistics
-          return false unless bs
-          return false unless val.is_a?(Bool)
-          tc = bs.true_count
-          nv = stats.number_of_values
-          min_b = tc == nv ? 1 : 0
-          max_b = tc > 0_u64 ? 1 : 0
-          prune_range?(min_b, max_b, val ? 1 : 0, op)
-        else
-          false
+          if bs = stats.bucket_statistics
+            tc = bs.true_count
+            min_v = tc == nv
+            max_v = tc > 0_u64
+          end
         end
-      end
 
-      private def prune_range?(min_v, max_v, val, op : PredicateOp) : Bool
-        case op
-        when .eq?  then val < min_v || val > max_v
-        when .lt?  then min_v >= val
-        when .lte? then min_v > val
-        when .gt?  then max_v <= val
-        when .gte? then max_v < val
-        else            false
-        end
+        Arrow::Stats::ColumnStats.new(
+          null_count: null_count,
+          min: min_v,
+          max: max_v,
+          nan_count: nan_count,
+        )
       end
     end
 
     # Parsed ORC file header/footer metadata (read via tail seek without downloading data stripes).
     class OrcFileMeta
+      include Arrow::File::Metadata
+
       getter file_size : Int64
       getter postscript : PostScript
       getter footer : Footer
@@ -212,17 +211,17 @@ module Arrow
         @footer.stripes.size
       end
 
+      def row_group_count : Int32
+        @footer.stripes.size
+      end
+
       def num_rows : Int64
         @footer.number_of_rows.to_i64
       end
-    end
 
-    # Execution counters for verifying stripe & row-group pruning in tests and telemetry.
-    class ReadMetrics
-      property stripes_read : Int32 = 0
-      property stripes_pruned : Int32 = 0
-      property row_groups_read : Int32 = 0
-      property row_groups_pruned : Int32 = 0
+      def row_count : Int64
+        @footer.number_of_rows.to_i64
+      end
     end
 
     # Pure-Crystal Apache ORC v0.12 binary columnar reader with column projection,
@@ -330,9 +329,14 @@ module Arrow
           meta.footer.stripes.each_index do |si|
             break if fetch && emitted >= fetch
 
-            if !predicates.empty? && (fm = meta.metadata) && (ss = fm.stripe_stats[si]?)
-              if StatisticsPruner.can_prune_stripe?(ss.col_stats, meta.schema, predicates)
-                metrics.try { |m| m.stripes_pruned += 1 }
+            if !predicates.empty?
+              if (fm = meta.metadata) && (ss = fm.stripe_stats[si]?)
+                if StatisticsPruner.can_prune_stripe?(ss.col_stats, meta.schema, predicates)
+                  metrics.try(&.record_stripes_pruned)
+                  next
+                end
+              elsif predicates.any?(&.kind.always_false?)
+                metrics.try(&.record_stripes_pruned)
                 next
               end
             end
@@ -350,6 +354,7 @@ module Arrow
             end
 
             emitted += batch.row_count.to_i64
+            metrics.try(&.record_rows_read(batch.row_count))
             batches << batch
           end
           batches
@@ -452,18 +457,16 @@ module Arrow
           num_rgs.times { |rg| surviving_rgs << rg }
         end
 
-        metrics.try do |m|
-          m.row_groups_pruned += pruned_rgs
-        end
+        metrics.try(&.record_row_groups_pruned(pruned_rgs)) if pruned_rgs > 0
 
         if surviving_rgs.empty?
-          metrics.try { |m| m.stripes_pruned += 1 }
+          metrics.try(&.record_stripes_pruned)
           return nil
         end
 
         metrics.try do |m|
-          m.stripes_read += 1
-          m.row_groups_read += surviving_rgs.size
+          m.record_stripes_read
+          m.record_row_groups_read(surviving_rgs.size)
         end
 
         all_rgs_survive = surviving_rgs.size == num_rgs
