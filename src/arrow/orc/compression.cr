@@ -6,6 +6,7 @@ require "./proto"
 
 module Arrow
   module ORC
+    # :nodoc:
     # Reusable thread-safe scratch pool for ORC Snappy/Zlib compression & decompression.
     class CompressionScratch
       MAX_POOLED = 16

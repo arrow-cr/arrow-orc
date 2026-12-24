@@ -5,6 +5,27 @@ require "./writer"
 module Arrow
   module ORC
     # `Arrow::File::Format` implementation for Apache ORC v0.12 files (`.orc`).
+    #
+    # ```
+    # format = Arrow::ORC::Format.new(
+    #   Arrow::ORC::WriterOptions.new(compression: Arrow::ORC::CompressionKind::Snappy),
+    #   pool: pool,
+    # )
+    # io = IO::Memory.new
+    # format.write_batches(io, schema, [batch])
+    #
+    # bytes = io.to_slice
+    # meta = format.read_metadata(IO::Memory.new(bytes, writable: false))
+    # batches = format.read_all(
+    #   IO::Memory.new(bytes, writable: false),
+    #   Arrow::File::ReadOptions.new(projection: [0], limit: 10_i64, pool: pool),
+    # )
+    # begin
+    #   batches.sum(&.row_count)
+    # ensure
+    #   batches.each(&.release)
+    # end
+    # ```
     class Format
       include Arrow::File::Format
 

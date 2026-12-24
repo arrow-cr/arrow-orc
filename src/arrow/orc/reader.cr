@@ -186,8 +186,24 @@ module Arrow
       end
     end
 
-    # Pure-Crystal Apache ORC v0.12 binary columnar reader with column projection,
-    # stripe statistics pruning, row-group statistics pruning, and direct-to-AlignedBuffer decoding.
+    # Pure-Crystal Apache ORC v0.12 binary columnar reader (aliased as `Arrow::ORC::Reader`)
+    # with column projection, stripe & row-group statistics pruning, `ROW_INDEX`
+    # seeking, and direct-to-`AlignedBuffer` decoding.
+    #
+    # ```
+    # meta = Arrow::ORC::Reader.read_file_meta(io)
+    # batches = Arrow::ORC::Reader.read_all(
+    #   io,
+    #   pool: pool,
+    #   projection: [0, 1],
+    #   predicates: [Arrow::Predicate.gte("id", 100_i64)],
+    # )
+    # begin
+    #   batches.sum(&.row_count)
+    # ensure
+    #   batches.each(&.release)
+    # end
+    # ```
     module OrcReader
       extend self
 
@@ -1516,6 +1532,7 @@ module Arrow
       end
     end
 
+    # Short alias for `OrcReader`.
     alias Reader = OrcReader
 
     # Pull-based `Arrow::BatchStream` reading an ORC file one stripe at a time

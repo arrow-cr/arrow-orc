@@ -514,6 +514,7 @@ module Arrow
     module IntegerRleV2
       extend self
 
+      # ORC Integer RLE v2 sub-encoding header tags (top 2 bits of first byte).
       enum SubEncoding : UInt8
         ShortRepeat = 0
         Direct      = 1

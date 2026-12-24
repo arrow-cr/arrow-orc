@@ -2,17 +2,24 @@ require "protobuf"
 
 module Arrow
   module ORC
+    # Base exception for all Apache ORC errors raised by `Arrow::ORC`.
     class Error < Arrow::Error
     end
 
+    # Raised when an ORC file, Protobuf message, or RLE/compressed stream is malformed.
     class FormatError < Error
     end
 
+    # Raised when an ORC feature, column type, or compression codec is not supported.
     class UnsupportedError < Error
     end
 
+    # 3-byte leading Apache ORC file header magic (`"ORC"`).
     ORC_MAGIC = Bytes['O'.ord.to_u8, 'R'.ord.to_u8, 'C'.ord.to_u8]
 
+    # ORC compression codecs (`orc_proto.proto` `enum CompressionKind`).
+    #
+    # `None`, `Zlib`, and `Snappy` are implemented by `CompressionChunkCodec`.
     enum CompressionKind : UInt32
       None   = 0
       Zlib   = 1
@@ -22,6 +29,7 @@ module Arrow
       Zstd   = 5
     end
 
+    # ORC column type kinds (`orc_proto.proto` `enum Type.Kind`).
     enum TypeKind : UInt32
       Boolean   =  0
       Byte      =  1
@@ -43,6 +51,7 @@ module Arrow
       Char      = 17
     end
 
+    # ORC stripe stream kinds (`orc_proto.proto` `enum Stream.Kind`).
     enum StreamKind : UInt32
       Present         = 0
       Data            = 1
@@ -53,6 +62,7 @@ module Arrow
       RowIndex        = 6
     end
 
+    # ORC column encoding kinds (`orc_proto.proto` `enum ColumnEncoding.Kind`).
     enum ColumnEncodingKind : UInt32
       Direct       = 0
       Dictionary   = 1
@@ -60,8 +70,8 @@ module Arrow
       DictionaryV2 = 3
     end
 
-    # --- ORC v0.12 Protobuf Messages (proto2 over `Protobuf::SliceReader` & `Protobuf::FastWriter`) ---
-
+    # ORC v0.12 integer column statistics (`orc_proto.proto` `message IntegerStatistics`),
+    # encoded/decoded via `Protobuf::SliceReader` and `Protobuf::FastWriter`.
     struct IntegerStatistics
       property minimum : Int64?
       property maximum : Int64?
@@ -108,6 +118,7 @@ module Arrow
       end
     end
 
+    # ORC floating-point column statistics (`orc_proto.proto` `message DoubleStatistics`).
     struct DoubleStatistics
       property minimum : Float64?
       property maximum : Float64?
@@ -154,6 +165,7 @@ module Arrow
       end
     end
 
+    # ORC string column statistics (`orc_proto.proto` `message StringStatistics`).
     struct StringStatistics
       property minimum : String?
       property maximum : String?
@@ -200,6 +212,7 @@ module Arrow
       end
     end
 
+    # ORC boolean column statistics (`orc_proto.proto` `message BucketStatistics`).
     struct BucketStatistics
       property count : Array(UInt64)
 
@@ -237,6 +250,7 @@ module Arrow
       end
     end
 
+    # ORC date column statistics (`orc_proto.proto` `message DateStatistics`).
     struct DateStatistics
       property minimum : Int32?
       property maximum : Int32?
@@ -277,6 +291,7 @@ module Arrow
       end
     end
 
+    # ORC binary column statistics (`orc_proto.proto` `message BinaryStatistics`).
     struct BinaryStatistics
       property sum : Int64?
 
@@ -311,6 +326,7 @@ module Arrow
       end
     end
 
+    # ORC timestamp column statistics (`orc_proto.proto` `message TimestampStatistics`).
     struct TimestampStatistics
       property minimum_utc : Int64?
       property maximum_utc : Int64?
@@ -370,6 +386,8 @@ module Arrow
       end
     end
 
+    # Per-column statistics container (`orc_proto.proto` `message ColumnStatistics`)
+    # shared across file footers, stripe statistics, and row-index entries.
     class ColumnStatistics
       property number_of_values : UInt64
       property int_statistics : IntegerStatistics?
@@ -533,6 +551,8 @@ module Arrow
       end
     end
 
+    # Single row-group entry inside a `RowIndex` (`orc_proto.proto` `message RowIndexEntry`),
+    # storing stream seek positions and per-row-group `ColumnStatistics`.
     struct RowIndexEntry
       property positions : Array(UInt64)
       property statistics : ColumnStatistics?
@@ -571,6 +591,7 @@ module Arrow
       end
     end
 
+    # Per-column stripe row-group index (`orc_proto.proto` `message RowIndex`).
     struct RowIndex
       property entries : Array(RowIndexEntry)
 
@@ -605,6 +626,7 @@ module Arrow
       end
     end
 
+    # Metadata entry describing a single stream inside a stripe (`orc_proto.proto` `message Stream`).
     struct StreamInfo
       property kind : StreamKind
       property column : UInt32
@@ -645,6 +667,7 @@ module Arrow
       end
     end
 
+    # Per-column encoding descriptor in a `StripeFooter` (`orc_proto.proto` `message ColumnEncoding`).
     struct ColumnEncoding
       property kind : ColumnEncodingKind
       property dictionary_size : UInt32
@@ -681,6 +704,8 @@ module Arrow
       end
     end
 
+    # Per-stripe metadata footer (`orc_proto.proto` `message StripeFooter`) listing
+    # streams, column encodings, and writer timezone.
     struct StripeFooter
       property streams : Array(StreamInfo)
       property columns : Array(ColumnEncoding)
@@ -727,6 +752,7 @@ module Arrow
       end
     end
 
+    # File-footer locator for a single stripe (`orc_proto.proto` `message StripeInformation`).
     struct StripeInformation
       property offset : UInt64
       property index_length : UInt64
@@ -781,6 +807,7 @@ module Arrow
       end
     end
 
+    # Node in the ORC schema type tree (`orc_proto.proto` `message Type`).
     struct OrcType
       property kind : TypeKind
       property subtypes : Array(UInt32)
@@ -846,6 +873,7 @@ module Arrow
       end
     end
 
+    # Per-stripe column statistics table (`orc_proto.proto` `message StripeStatistics`).
     struct StripeStatistics
       property col_stats : Array(ColumnStatistics)
 
@@ -878,6 +906,7 @@ module Arrow
       end
     end
 
+    # File-level stripe statistics section (`orc_proto.proto` `message Metadata`).
     struct FileMetadata
       property stripe_stats : Array(StripeStatistics)
 
@@ -910,6 +939,8 @@ module Arrow
       end
     end
 
+    # Top-level ORC file footer (`orc_proto.proto` `message Footer`) holding
+    # stripe locations, schema types, user metadata, row count, and file-level statistics.
     struct Footer
       property header_length : UInt64
       property content_length : UInt64
@@ -995,6 +1026,8 @@ module Arrow
       end
     end
 
+    # Uncompressed ORC file tail postscript (`orc_proto.proto` `message PostScript`)
+    # locating the compressed `Footer` and `FileMetadata` sections.
     struct PostScript
       property footer_length : UInt64
       property compression : CompressionKind

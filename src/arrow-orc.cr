@@ -15,6 +15,35 @@ require "./arrow/orc/reader"
 require "./arrow/orc/format"
 
 module Arrow
+  # Pure-Crystal Apache ORC v0.12 columnar file reader, writer, Protobuf
+  # metadata codec, and `Arrow::File::Format` implementation for Crystal Arrow.
+  #
+  # ```
+  # require "arrow-orc"
+  #
+  # pool = Arrow::MemoryPool.new
+  # schema = Arrow::Schema.new([
+  #   Arrow::Field.new("id", Arrow::DataType.int64, nullable: true),
+  #   Arrow::Field.new("dept", Arrow::DataType.utf8_view, nullable: true),
+  # ])
+  # batch = Arrow::RecordBatch.new(schema, [
+  #   Arrow::Int64Array.from_values([1_i64, 2_i64], pool: pool),
+  #   Arrow::Utf8ViewArray.from_values(["eng", "ops"], pool: pool),
+  # ] of Arrow::ColumnArray)
+  #
+  # bytes = begin
+  #   Arrow::ORC::Writer.write_batches([batch], schema, pool: pool)
+  # ensure
+  #   batch.release
+  # end
+  #
+  # batches = Arrow::ORC::Reader.read_all(IO::Memory.new(bytes, writable: false), pool: pool)
+  # begin
+  #   batches.sum(&.row_count) # => 2
+  # ensure
+  #   batches.each(&.release)
+  # end
+  # ```
   module ORC
     VERSION = "0.1.0"
   end

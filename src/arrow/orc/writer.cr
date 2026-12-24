@@ -7,6 +7,11 @@ require "./rle"
 
 module Arrow
   module ORC
+    # Configuration options for `Arrow::ORC::OrcWriter` and `Arrow::ORC::Format`.
+    #
+    # Controls chunk compression codec and block size, target rows per stripe,
+    # `ROW_INDEX` stride, and the distinct-key ratio threshold for switching
+    # string columns between `DICTIONARY_V2` and `DIRECT_V2`.
     struct WriterOptions
       getter compression : CompressionKind
       getter compression_block_size : Int32
@@ -118,7 +123,17 @@ module Arrow
       end
     end
 
-    # Pure-Crystal Apache ORC v0.12 columnar file writer.
+    # Pure-Crystal Apache ORC v0.12 columnar file writer (aliased as `Arrow::ORC::Writer`).
+    #
+    # Buffers incoming `Arrow::RecordBatch`es into stripes, writes `ROW_INDEX`
+    # statistics and seek positions per row group, automatically selects
+    # `DICTIONARY_V2` vs `DIRECT_V2` for strings, and emits compressed `FileMetadata`,
+    # `Footer`, and `PostScript` trailers on `#close`.
+    #
+    # ```
+    # opts = Arrow::ORC::WriterOptions.new(compression: Arrow::ORC::CompressionKind::Snappy)
+    # bytes = Arrow::ORC::Writer.write_batches([batch], schema, opts, pool)
+    # ```
     class OrcWriter
       getter schema : Arrow::Schema
       getter options : WriterOptions
@@ -152,6 +167,8 @@ module Arrow
         @current_offset = ORC_MAGIC.size.to_u64
       end
 
+      # Appends all active rows of `batch` to the ORC stream (compacting any
+      # selection vector and flushing full stripes automatically). Returns rows written.
       def write_batch(batch : Arrow::RecordBatch) : Int64
         raise FormatError.new("OrcWriter is already closed") if @closed
         n = batch.row_count
@@ -183,6 +200,7 @@ module Arrow
         n.to_i64
       end
 
+      # Flushes any buffered batches into a completed ORC stripe.
       def flush_stripe : Nil
         return if @buffered_rows == 0
 
@@ -203,6 +221,8 @@ module Arrow
         end
       end
 
+      # Flushes any remaining rows and writes the ORC `FileMetadata`, `Footer`,
+      # `PostScript`, and 1-byte postscript length trailer.
       def close : Nil
         return if @closed
         begin
@@ -262,6 +282,7 @@ module Arrow
         @comp_scratch ||= CompressionScratch.acquire
       end
 
+      # Encodes `batches` into an in-memory ORC file byte slice.
       def self.write_batches(
         batches : Array(Arrow::RecordBatch),
         schema : Arrow::Schema,
@@ -278,6 +299,7 @@ module Arrow
         io.to_slice
       end
 
+      # Encodes `batches` directly to an `ObjectStore` at `path` and returns total rows written.
       def self.write_to_store(
         store : ::ObjectStore,
         path : String,
@@ -1355,6 +1377,7 @@ module Arrow
       end
     end
 
+    # Short alias for `OrcWriter`.
     alias Writer = OrcWriter
   end
 end
