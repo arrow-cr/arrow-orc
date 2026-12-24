@@ -12,25 +12,25 @@ description: |
 dependencies:
   arrow-array:
     github: arrow-cr/arrow-array
-    branch: main
+    version: ~> 1.0.0
   arrow-predicate:
     github: arrow-cr/arrow-predicate
-    branch: main
+    version: ~> 1.0.0
   arrow-stats:
     github: arrow-cr/arrow-stats
-    branch: main
+    version: ~> 1.0.0
   arrow-file:
     github: arrow-cr/arrow-file
-    branch: main
+    version: ~> 1.0.0
   arrow-select:
     github: arrow-cr/arrow-select
-    branch: main
+    version: ~> 1.0.0
   object-store:
     github: object-store-cr/object-store
-    branch: main
+    version: ~> 1.0.0
   snappy:
     github: compress-cr/snappy
-    branch: main
+    version: ~> 1.0.0
   protobuf:
     github: Qard/protobuf.cr
     branch: main
