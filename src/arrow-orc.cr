@@ -14,6 +14,7 @@ require "./arrow/orc/writer"
 require "./arrow/orc/reader"
 require "./arrow/orc/format"
 
+# Apache Arrow for Crystal namespace.
 module Arrow
   # Pure-Crystal Apache ORC v0.12 columnar file reader, writer, Protobuf
   # metadata codec, and `Arrow::File::Format` implementation for Crystal Arrow.
@@ -45,6 +46,7 @@ module Arrow
   # end
   # ```
   module ORC
+    # Semantic version of the `arrow-orc` shard.
     VERSION = "0.1.0"
   end
 end

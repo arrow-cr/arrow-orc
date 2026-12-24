@@ -69,21 +69,46 @@ module Arrow
     # Compressed streams consist of chunks with a 3-byte little-endian header:
     # `header = (compressed_length << 1) | (is_original ? 1 : 0)`.
     # `ZLIB` uses raw RFC 1951 deflate; `SNAPPY` uses raw Snappy blocks.
+    #
+    # ```
+    # raw = ("apache-orc-data-" * 64).to_slice
+    # compressed = Arrow::ORC::CompressionChunkCodec.compress_stream(
+    #   raw,
+    #   Arrow::ORC::CompressionKind::Snappy,
+    # )
+    # restored = Arrow::ORC::CompressionChunkCodec.decompress_stream(
+    #   compressed,
+    #   Arrow::ORC::CompressionKind::Snappy,
+    # )
+    # restored == raw # => true
+    # ```
     module CompressionChunkCodec
       extend self
 
+      # Default uncompressed compression chunk size in bytes (256 KiB).
       DEFAULT_BLOCK_SIZE = 262_144 # 256 KiB
 
       # Tracks the mapping from raw uncompressed byte ranges to compressed chunk offsets.
       struct ChunkPos
+        # Starting byte offset in the uncompressed input stream.
         getter raw_start : Int32
+
+        # Exclusive ending byte offset in the uncompressed input stream.
         getter raw_end : Int32
+
+        # Starting byte offset of the chunk header in the compressed output stream.
         getter comp_start : Int32
 
+        # Creates a chunk offset mapping from `[raw_start, raw_end)` to `comp_start`.
         def initialize(@raw_start : Int32, @raw_end : Int32, @comp_start : Int32)
         end
       end
 
+      # Compresses `raw` into an ORC chunked stream using `kind` and `block_size`.
+      #
+      # Returns `raw` unchanged when `kind` is `CompressionKind::None`, or
+      # `Bytes.empty` when `raw` is empty. Chunks that do not shrink under
+      # compression are stored verbatim with the `is_original` header flag set.
       def compress_stream(
         raw : Bytes,
         kind : CompressionKind,
@@ -97,6 +122,10 @@ module Arrow
         io.to_slice
       end
 
+      # Compresses `raw` into ORC compression chunks and writes them directly to `io`.
+      #
+      # Splits `raw` into blocks of at most `block_size` bytes. When `kind` is
+      # `CompressionKind::None`, writes `raw` verbatim without chunk headers.
       def write_compressed_chunks(
         io : IO,
         raw : Bytes,
@@ -176,6 +205,11 @@ module Arrow
         end
       end
 
+      # Decompresses an ORC chunked stream produced with `kind` into raw bytes.
+      #
+      # Returns `compressed` unchanged when `kind` is `CompressionKind::None` or
+      # when `compressed` is empty. Raises `FormatError` on truncated headers or
+      # corrupt payloads, and `UnsupportedError` for unsupported codecs.
       def decompress_stream(compressed : Bytes, kind : CompressionKind) : Bytes
         return compressed if kind.none? || compressed.empty?
 

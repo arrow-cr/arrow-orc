@@ -6,23 +6,42 @@ module Arrow
     # Byte RLE encoder & decoder per Apache ORC specification:
     # - Control byte `c : Int8 >= 0`: repeat the following single byte `c + 3` times (`3..130`).
     # - Control byte `c : Int8 < 0`: `-c` literal bytes follow (`1..128`).
+    #
+    # ```
+    # raw = Bytes[7, 7, 7, 7, 1, 2, 3]
+    # encoded = Arrow::ORC::ByteRle.encode(raw)
+    # Arrow::ORC::ByteRle.decode(encoded, raw.size) == raw # => true
+    # ```
     module ByteRle
       extend self
 
-      MIN_REPEAT  =   3
-      MAX_REPEAT  = 130
+      # Minimum run length encoded as a repeat run (`3`).
+      MIN_REPEAT = 3
+
+      # Maximum run length encoded as a single repeat run (`130`).
+      MAX_REPEAT = 130
+
+      # Maximum number of uncompressed literal bytes in a single literal run (`128`).
       MAX_LITERAL = 128
 
       # Tracks each encoded ByteRle run's raw stream offset and uncompressed byte range.
       struct RunPos
+        # Byte offset of the run's control byte in the RLE-encoded stream.
         getter raw_offset : Int32
+
+        # Starting byte index of this run in the uncompressed output.
         getter out_start : Int32
+
+        # Number of uncompressed bytes produced by this run.
         getter out_len : Int32
 
+        # Creates a `RunPos` describing an encoded run at `raw_offset` covering
+        # `out_len` uncompressed bytes starting at `out_start`.
         def initialize(@raw_offset : Int32, @out_start : Int32, @out_len : Int32)
         end
       end
 
+      # Encodes `bytes` using ORC Byte RLE and writes the encoded stream to `io`.
       def encode(bytes : Bytes, io : IO) : Nil
         n = bytes.size
         return if n == 0
@@ -122,12 +141,16 @@ module Arrow
         runs
       end
 
+      # Encodes `bytes` using ORC Byte RLE and returns the resulting byte slice.
       def encode(bytes : Bytes) : Bytes
         io = IO::Memory.new(bytes.size + 8)
         encode(bytes, io)
         io.to_slice
       end
 
+      # Decodes `count` uncompressed bytes from the ORC Byte RLE stream `src`.
+      #
+      # Raises `FormatError` if `src` ends before `count` bytes are decoded.
       def decode(src : Bytes, count : Int32) : Bytes
         return Bytes.empty if count == 0
         dst = Bytes.new(count)
@@ -195,6 +218,13 @@ module Arrow
     # Boolean RLE encoder & decoder per Apache ORC specification:
     # Packs 8 booleans per byte MSB-first (bit 7 = index 0, bit 0 = index 7),
     # then encodes the packed bytes using `ByteRle`.
+    #
+    # ```
+    # bools = [true, false, true, true, false]
+    # io = IO::Memory.new
+    # Arrow::ORC::BooleanRle.encode(bools, bools.size, io)
+    # Arrow::ORC::BooleanRle.decode(io.to_slice, bools.size) # => [true, false, true, true, false]
+    # ```
     module BooleanRle
       extend self
 
@@ -208,6 +238,7 @@ module Arrow
         r
       end
 
+      # Encodes `count` boolean values from `bools` MSB-first via `ByteRle` into `io`.
       def encode(bools : Enumerable(Bool), count : Int32, io : IO) : Nil
         return if count == 0
         num_bytes = (count + 7) // 8
@@ -222,6 +253,7 @@ module Arrow
         ByteRle.encode(packed, io)
       end
 
+      # Encodes `count` booleans yielded by the block for indices `0...count` into `io`.
       def encode_from_proc(count : Int32, io : IO, & : Int32 -> Bool) : Nil
         return if count == 0
         num_bytes = (count + 7) // 8
@@ -234,6 +266,7 @@ module Arrow
         ByteRle.encode(packed, io)
       end
 
+      # Decodes `count` boolean values from an ORC Boolean RLE stream `src`.
       def decode(src : Bytes, count : Int32) : Array(Bool)
         return [] of Bool if count == 0
         num_bytes = (count + 7) // 8
@@ -350,13 +383,26 @@ module Arrow
     end
 
     # Integer RLE v1 encoder & decoder per Apache ORC specification.
+    #
+    # ```
+    # vals = [10_i64, 15_i64, 20_i64, 25_i64, -100_i64]
+    # io = IO::Memory.new
+    # Arrow::ORC::IntegerRleV1.encode(vals, signed: true, io: io)
+    # Arrow::ORC::IntegerRleV1.decode(io.to_slice, vals.size, signed: true) == vals # => true
+    # ```
     module IntegerRleV1
       extend self
 
-      MIN_REPEAT  =   3
-      MAX_REPEAT  = 130
+      # Minimum sequence length encoded as a delta run (`3`).
+      MIN_REPEAT = 3
+
+      # Maximum sequence length encoded as a single delta run (`130`).
+      MAX_REPEAT = 130
+
+      # Maximum number of varint literals in a single literal run (`128`).
       MAX_LITERAL = 128
 
+      # Encodes `values` into `io` using ORC Integer RLE v1 (`signed: true` applies zigzag encoding).
       def encode(values : Slice(Int64) | Array(Int64), signed : Bool, io : IO) : Nil
         n = values.size
         return if n == 0
@@ -387,6 +433,7 @@ module Arrow
         flush_literals(lits, signed, io)
       end
 
+      # Decodes `count` integers from an ORC Integer RLE v1 stream `src`.
       def decode(src : Bytes, count : Int32, signed : Bool) : Array(Int64)
         return [] of Int64 if count == 0
         buf = Slice(Int64).new(count)
@@ -471,6 +518,7 @@ module Arrow
         lits.clear
       end
 
+      # :nodoc:
       @[AlwaysInline]
       protected def write_varint(io : IO, v : UInt64) : Nil
         n = v
@@ -511,6 +559,12 @@ module Arrow
     # - `DIRECT` (`0b01`)
     # - `PATCHED_BASE` (`0b10`)
     # - `DELTA` (`0b11`)
+    #
+    # ```
+    # vals = [100_i64, 103_i64, 106_i64, 109_i64, -50_i64, 42_i64]
+    # encoded = Arrow::ORC::IntegerRleV2.encode_bytes(vals, signed: true)
+    # Arrow::ORC::IntegerRleV2.decode(encoded, vals.size, signed: true) == vals # => true
+    # ```
     module IntegerRleV2
       extend self
 
@@ -522,6 +576,7 @@ module Arrow
         Delta       = 3
       end
 
+      # Maximum number of integers encoded in a single RLE v2 run (`512`).
       MAX_SCOPE = 512
 
       # ORC RLEv2 5-bit encoded width -> actual bit width table (32 entries).
@@ -542,11 +597,13 @@ module Arrow
         end
       end
 
+      # Zigzag-encodes a signed 64-bit integer into an unsigned 64-bit value.
       @[AlwaysInline]
       def zigzag_encode(v : Int64) : UInt64
         (v.to_u64! << 1) ^ (v >> 63).to_u64!
       end
 
+      # Decodes a zigzag-encoded unsigned 64-bit integer back to `Int64`.
       @[AlwaysInline]
       def zigzag_decode(u : UInt64) : Int64
         ((u >> 1).to_i64!) ^ -((u & 1_u64).to_i64!)
@@ -566,6 +623,7 @@ module Arrow
         {31, 64}
       end
 
+      # Returns the minimum number of bits required to represent unsigned integer `u` (`0` for `0_u64`).
       @[AlwaysInline]
       def bits_required(u : UInt64) : Int32
         return 0 if u == 0_u64
@@ -636,6 +694,7 @@ module Arrow
         end
       end
 
+      # Encodes `values` with `#encode` and returns the encoded byte slice.
       def encode_bytes(values : Slice(Int64) | Array(Int64), signed : Bool) : Bytes
         io = IO::Memory.new(values.size * 2 + 16)
         encode(values, signed, io)
@@ -644,6 +703,7 @@ module Arrow
 
       # --- Explicit sub-encoding writers ---
 
+      # Writes a `SHORT_REPEAT` run of `value` repeated `count` times (`3..10`) to `io`.
       def encode_short_repeat(value : Int64, count : Int32, signed : Bool, io : IO) : Nil
         raise FormatError.new("SHORT_REPEAT count must be in 3..10, got #{count}") unless count >= 3 && count <= 10
         u = signed ? zigzag_encode(value) : value.to_u64!
@@ -657,6 +717,7 @@ module Arrow
         end
       end
 
+      # Writes a bit-packed `DIRECT` run of `length` values (`1..512`) starting at `values[offset]` to `io`.
       def encode_direct(values : Slice(Int64) | Array(Int64), offset : Int32, length : Int32, signed : Bool, io : IO) : Nil
         raise FormatError.new("DIRECT length must be in 1..512, got #{length}") unless length >= 1 && length <= MAX_SCOPE
         max_bits = 0
@@ -679,6 +740,8 @@ module Arrow
         end
       end
 
+      # Writes a constant-stride `DELTA` run (`fb = 0`, `bit_width = 0`) of `length` values (`1..512`)
+      # starting at `base` and stepping by `delta_base` to `io`.
       def encode_delta_fixed(base : Int64, delta_base : Int64, length : Int32, signed : Bool, io : IO) : Nil
         raise FormatError.new("DELTA length must be in 1..512, got #{length}") unless length >= 1 && length <= MAX_SCOPE
         len_m1 = length - 1
@@ -691,6 +754,7 @@ module Arrow
         IntegerRleV1.write_varint(io, zigzag_encode(delta_base))
       end
 
+      # Writes a monotonic `DELTA` run of `length` values (`2..512`) starting at `values[offset]` to `io`.
       def encode_delta(values : Slice(Int64) | Array(Int64), offset : Int32, length : Int32, signed : Bool, io : IO) : Nil
         raise FormatError.new("DELTA length must be in 2..512, got #{length}") unless length >= 2 && length <= MAX_SCOPE
         base = values[offset]
@@ -874,6 +938,8 @@ module Arrow
 
       # --- Fast Pointer-Based Decoders (all 4 sub-encodings) ---
 
+      # Decodes `count` integers from an ORC Integer RLE v2 stream `src` across all
+      # four sub-encodings (`SHORT_REPEAT`, `DIRECT`, `PATCHED_BASE`, `DELTA`).
       def decode(src : Bytes, count : Int32, signed : Bool) : Array(Int64)
         return [] of Int64 if count == 0
         buf = Slice(Int64).new(count)
@@ -1492,17 +1558,29 @@ module Arrow
     end
 
     # ORC Timestamp helpers (epoch = 2015-01-01 00:00:00 UTC).
+    #
+    # ```
+    # unix_ns = 1_700_000_000_123_456_789_i64
+    # orc_sec, nanos = Arrow::ORC::TimestampCodec.split_unix_nanos(unix_ns)
+    # encoded_nanos = Arrow::ORC::TimestampCodec.encode_nanos(nanos)
+    # restored_nanos = Arrow::ORC::TimestampCodec.decode_nanos(encoded_nanos)
+    # Arrow::ORC::TimestampCodec.combine_to_unix_nanos(orc_sec, restored_nanos) == unix_ns # => true
+    # ```
     module TimestampCodec
       extend self
 
+      # Unix timestamp in seconds corresponding to the ORC epoch (`2015-01-01 00:00:00 UTC`).
       ORC_EPOCH_SECONDS = 1_420_070_400_i64
 
+      # :nodoc:
       POW10 = StaticArray(Int64, 8).new do |i|
         v = 1_i64
         i.times { v *= 10_i64 }
         v
       end
 
+      # Encodes a nanosecond fractional component (`0..999_999_999`) using ORC's
+      # trailing-zero compression in the low 3 bits.
       def encode_nanos(nanos : Int32) : Int64
         return 0_i64 if nanos == 0
         zeros = 0
@@ -1518,6 +1596,7 @@ module Arrow
         end
       end
 
+      # Decodes an ORC-encoded nanosecond value back into raw nanoseconds (`0..999_999_999`).
       def decode_nanos(encoded : Int64) : Int32
         zeros = (encoded & 0x07_i64).to_i32
         val = encoded >> 3
@@ -1527,12 +1606,16 @@ module Arrow
         val.to_i32
       end
 
+      # Splits Unix epoch nanoseconds `unix_ns` into `{orc_seconds_since_2015, nanos}`
+      # with `nanos` always in `0..999_999_999`.
       def split_unix_nanos(unix_ns : Int64) : {Int64, Int32}
         secs = unix_ns >= 0 ? (unix_ns // 1_000_000_000_i64) : ((unix_ns - 999_999_999_i64) // 1_000_000_000_i64)
         ns = (unix_ns - secs * 1_000_000_000_i64).to_i32
         {secs - ORC_EPOCH_SECONDS, ns}
       end
 
+      # Combines `orc_secs` (seconds relative to `ORC_EPOCH_SECONDS`) and `nanos`
+      # back into signed Unix epoch nanoseconds.
       def combine_to_unix_nanos(orc_secs : Int64, nanos : Int32) : Int64
         (orc_secs + ORC_EPOCH_SECONDS) * 1_000_000_000_i64 + nanos.to_i64
       end

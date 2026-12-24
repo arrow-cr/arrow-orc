@@ -12,13 +12,33 @@ module Arrow
     # Controls chunk compression codec and block size, target rows per stripe,
     # `ROW_INDEX` stride, and the distinct-key ratio threshold for switching
     # string columns between `DICTIONARY_V2` and `DIRECT_V2`.
+    #
+    # ```
+    # opts = Arrow::ORC::WriterOptions.new(
+    #   compression: Arrow::ORC::CompressionKind::Snappy,
+    #   stripe_rows: 100_000,
+    #   row_index_stride: 10_000,
+    # )
+    # ```
     struct WriterOptions
+      # Compression codec applied to stripe streams, footers, and metadata.
       getter compression : CompressionKind
+
+      # Uncompressed byte size of each compression chunk.
       getter compression_block_size : Int32
+
+      # Target maximum number of rows buffered per ORC stripe.
       getter stripe_rows : Int32
+
+      # Number of rows per row group recorded in `ROW_INDEX` streams.
       getter row_index_stride : Int32
+
+      # Maximum distinct-values-to-rows ratio (`0.0..1.0`) for encoding string
+      # columns with `DICTIONARY_V2`; set to `0.0` to always use `DIRECT_V2`.
       getter dictionary_key_size_threshold : Float64
 
+      # Creates writer options, raising `ArgumentError` if `stripe_rows`,
+      # `row_index_stride`, or `compression_block_size` is not positive.
       def initialize(
         @compression : CompressionKind = CompressionKind::Zlib,
         @compression_block_size : Int32 = CompressionChunkCodec::DEFAULT_BLOCK_SIZE,
@@ -33,11 +53,23 @@ module Arrow
     end
 
     # Maps between `Arrow::Schema` and ORC `Array(OrcType)`.
+    #
+    # ```
+    # schema = Arrow::Schema.new([
+    #   Arrow::Field.new("id", Arrow::DataType.int64, nullable: true),
+    #   Arrow::Field.new("name", Arrow::DataType.utf8_view, nullable: true),
+    # ])
+    # orc_types = Arrow::ORC::OrcSchemaMapper.to_orc_types(schema)
+    # orc_types[0].kind # => Arrow::ORC::TypeKind::Struct
+    # ```
     module OrcSchemaMapper
       extend self
 
+      # User metadata key storing per-column Arrow timestamp `Arrow::TimeUnit` overrides.
       TIME_UNIT_META_KEY = "arrow.time_units"
 
+      # Builds the flattened ORC type tree (root `STRUCT` at index `0` followed by
+      # leaf column `OrcType`s) for `schema`.
       def to_orc_types(schema : Arrow::Schema) : Array(OrcType)
         types = Array(OrcType).new(schema.size + 1)
         subtypes = Array(UInt32).new(schema.size) { |i| (i + 1).to_u32 }
@@ -50,6 +82,9 @@ module Arrow
         types
       end
 
+      # Converts an `Arrow::DataType` to its corresponding ORC `TypeKind`.
+      #
+      # Raises `UnsupportedError` if the Arrow type is not supported by ORC.
       def arrow_to_orc_kind(dt : Arrow::DataType) : TypeKind
         case dt.kind
         when .boolean?     then TypeKind::Boolean
@@ -67,6 +102,8 @@ module Arrow
         end
       end
 
+      # Reconstructs an `Arrow::Schema` from an ORC `Footer`'s root `STRUCT` type
+      # and optional `TIME_UNIT_META_KEY` metadata.
       def to_arrow_schema(footer : Footer) : Arrow::Schema
         raise FormatError.new("ORC footer has no root type") if footer.types.empty?
         root = footer.types[0]
@@ -83,6 +120,9 @@ module Arrow
         Arrow::Schema.new(fields)
       end
 
+      # Encodes timestamp column `Arrow::TimeUnit` metadata for storage under
+      # `TIME_UNIT_META_KEY` in the ORC `Footer`, or returns `nil` when `schema`
+      # contains no timestamp columns.
       def encode_time_units(schema : Arrow::Schema) : Bytes?
         parts = [] of String
         schema.fields.each_with_index do |f, idx|
@@ -133,11 +173,27 @@ module Arrow
     # ```
     # opts = Arrow::ORC::WriterOptions.new(compression: Arrow::ORC::CompressionKind::Snappy)
     # bytes = Arrow::ORC::Writer.write_batches([batch], schema, opts, pool)
+    #
+    # # Or stream batches incrementally to an IO:
+    # io = IO::Memory.new
+    # writer = Arrow::ORC::Writer.new(io, schema, opts, pool)
+    # begin
+    #   writer.write_batch(batch)
+    # ensure
+    #   writer.close
+    # end
     # ```
     class OrcWriter
+      # Arrow schema of the ORC file being written.
       getter schema : Arrow::Schema
+
+      # Active writer configuration options.
       getter options : WriterOptions
+
+      # Total number of rows accepted via `#write_batch` so far.
       getter rows_written : Int64 = 0_i64
+
+      # Returns `true` once `#close` has flushed the final stripe and written the file trailer.
       getter? closed : Bool = false
 
       @io : IO
@@ -151,6 +207,8 @@ module Arrow
       @current_offset : UInt64 = 0_u64
       @comp_scratch : CompressionScratch? = nil
 
+      # Opens a new ORC writer targeting `io` with `schema`, `options`, and `pool`,
+      # immediately writing the 3-byte `"ORC"` file header magic.
       def initialize(
         @io : IO,
         @schema : Arrow::Schema,
@@ -300,6 +358,11 @@ module Arrow
       end
 
       # Encodes `batches` directly to an `ObjectStore` at `path` and returns total rows written.
+      #
+      # ```
+      # store = ObjectStore::MemoryObjectStore.new
+      # rows = Arrow::ORC::Writer.write_to_store(store, "data.orc", [batch], schema, pool: pool)
+      # ```
       def self.write_to_store(
         store : ::ObjectStore,
         path : String,

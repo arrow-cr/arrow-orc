@@ -11,15 +11,31 @@ require "./writer"
 
 module Arrow
   module ORC
+    # Comparison operator alias re-exported from `Arrow::PredicateOp`.
     alias PredicateOp = Arrow::PredicateOp
+
+    # Scalar predicate value alias re-exported from `Arrow::PredicateValue`.
     alias PredicateValue = Arrow::PredicateValue
+
+    # Column filter predicate alias re-exported from `Arrow::Predicate`.
     alias ColumnPredicate = Arrow::Predicate
+
+    # Reader pruning and I/O counters alias re-exported from `Arrow::Stats::ReadMetrics`.
     alias ReadMetrics = Arrow::Stats::ReadMetrics
 
     # Evaluates `Arrow::Predicate`s (including `Compare`, `InList`, `IsNull`,
     # `IsNotNull`, `And`, `Or`, `Not`, `AlwaysFalse`) against ORC
     # `ColumnStatistics` via `Arrow::Stats::Pruner` to prune entire stripes and
     # individual row groups before reading data streams.
+    #
+    # ```
+    # preds = [Arrow::Predicate.gte("id", 500_i64)]
+    # pruned = Arrow::ORC::StatisticsPruner.can_prune_stripe?(
+    #   stripe_stats.col_stats,
+    #   meta.schema,
+    #   preds,
+    # )
+    # ```
     module StatisticsPruner
       extend self
 
@@ -28,6 +44,8 @@ module Arrow
       # uniformly across all columns in a single stripe or row group.
       private SYNTHETIC_ROW_COUNT = 2_i64
 
+      # Returns `true` if `col_stats` (indexed by 1-based ORC column ID with root
+      # struct at index `0`) prove that no row in the stripe can satisfy all `predicates`.
       def can_prune_stripe?(
         col_stats : Array(ColumnStatistics),
         schema : Arrow::Schema,
@@ -38,6 +56,9 @@ module Arrow
         Arrow::Stats::Pruner.can_prune_all?(predicates, SYNTHETIC_ROW_COUNT, columns, schema: schema)
       end
 
+      # Returns `true` if per-column row-group statistics `rg_stats` (keyed by
+      # 0-based Arrow column index) prove that no row in the row group can satisfy
+      # all `predicates`.
       def can_prune_row_group?(
         rg_stats : Hash(Int32, ColumnStatistics),
         schema : Arrow::Schema,
@@ -48,6 +69,8 @@ module Arrow
         Arrow::Stats::Pruner.can_prune_all?(predicates, SYNTHETIC_ROW_COUNT, columns, schema: schema)
       end
 
+      # Returns the sorted, deduplicated 0-based column indices in `schema`
+      # referenced by `predicates`.
       def filter_column_indices(schema : Arrow::Schema, predicates : Array(ColumnPredicate)) : Array(Int32)
         col_names = Set(String).new
         predicates.each(&.collect_columns(col_names))
@@ -151,15 +174,32 @@ module Arrow
     end
 
     # Parsed ORC file header/footer metadata (read via tail seek without downloading data stripes).
+    #
+    # ```
+    # meta = Arrow::ORC::Reader.read_file_meta(io)
+    # meta.num_rows     # => total rows across all stripes
+    # meta.stripe_count # => number of stripes
+    # meta.schema       # => Arrow::Schema
+    # ```
     class OrcFileMeta
       include Arrow::File::Metadata
 
+      # Total size of the ORC file in bytes.
       getter file_size : Int64
+
+      # Parsed uncompressed ORC `PostScript` trailer.
       getter postscript : PostScript
+
+      # Parsed ORC `Footer` containing stripes, schema types, and file statistics.
       getter footer : Footer
+
+      # Optional parsed `FileMetadata` containing per-stripe statistics for pruning.
       getter metadata : FileMetadata?
+
+      # Reconstructed `Arrow::Schema` for the ORC file.
       getter schema : Arrow::Schema
 
+      # Creates an `OrcFileMeta` container from parsed ORC tail sections.
       def initialize(
         @file_size : Int64,
         @postscript : PostScript,
@@ -169,18 +209,22 @@ module Arrow
       )
       end
 
+      # Returns the number of stripes in the ORC file.
       def stripe_count : Int32
         @footer.stripes.size
       end
 
+      # Returns the number of stripes (`Arrow::File::Metadata` row-group abstraction).
       def row_group_count : Int32
         @footer.stripes.size
       end
 
+      # Returns the total number of rows recorded in the file footer.
       def num_rows : Int64
         @footer.number_of_rows.to_i64
       end
 
+      # Returns the total number of rows (`Arrow::File::Metadata` interface).
       def row_count : Int64
         @footer.number_of_rows.to_i64
       end
@@ -207,6 +251,7 @@ module Arrow
     module OrcReader
       extend self
 
+      # Number of trailing bytes read in a single I/O operation when loading file metadata (16 KiB).
       TAIL_READ_SIZE = 16_384
 
       # Parsed Apache ORC v1 RowIndexEntry position for a single stream.
@@ -280,6 +325,12 @@ module Arrow
         OrcFileMeta.new(total_size, ps, footer, file_meta, schema)
       end
 
+      # Reads ORC file metadata directly from an `ObjectStore` at `path` using range reads.
+      #
+      # ```
+      # meta = Arrow::ORC::Reader.read_file_meta(store, "employees.orc")
+      # meta.num_rows
+      # ```
       def read_file_meta(store : ::ObjectStore, path : String) : OrcFileMeta
         io = ObjectStore::RangeReadIO.new(store, path)
         begin
@@ -1539,9 +1590,27 @@ module Arrow
     # with stripe pruning, row-group pruning, and column projection. Wrap with
     # `Arrow::File::LimitedBatchStream` for limit, cooperative cancellation,
     # and row-count metrics.
+    #
+    # ```
+    # meta = Arrow::ORC::Reader.read_file_meta(io)
+    # opts = Arrow::File::ReadOptions.new(pool: pool)
+    # stream = Arrow::ORC::OrcBatchStream.new(io, meta, meta.schema, opts)
+    # begin
+    #   while batch = stream.next_batch
+    #     begin
+    #       batch.row_count
+    #     ensure
+    #       batch.release
+    #     end
+    #   end
+    # ensure
+    #   stream.close
+    # end
+    # ```
     class OrcBatchStream
       include Arrow::BatchStream
 
+      # Output `Arrow::Schema` (projected when `options.projection` is set).
       getter schema : Arrow::Schema
 
       @io : IO
@@ -1550,6 +1619,8 @@ module Arrow
       @stripe_idx : Int32 = 0
       @closed : Bool = false
 
+      # Creates a new pull-based batch stream over `io` using pre-parsed `meta`,
+      # projected output `schema`, and `options`.
       def initialize(
         @io : IO,
         @meta : OrcFileMeta,
@@ -1558,6 +1629,8 @@ module Arrow
       )
       end
 
+      # Decodes and returns the next surviving stripe as an `Arrow::RecordBatch`,
+      # or `nil` when all stripes have been consumed or the stream is closed.
       def next_batch : Arrow::RecordBatch?
         return nil if @closed
         stripes = @meta.footer.stripes
@@ -1596,6 +1669,7 @@ module Arrow
         nil
       end
 
+      # Marks the stream closed so subsequent calls to `#next_batch` return `nil`.
       def close : Nil
         @closed = true
       end
