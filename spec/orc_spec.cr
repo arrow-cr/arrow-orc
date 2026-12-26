@@ -159,6 +159,54 @@ describe Arrow::ORC do
       enc_mixed = ORC::IntegerRleV2.encode_bytes(mixed, signed: true)
       ORC::IntegerRleV2.decode(enc_mixed, mixed.size, signed: true).should eq(mixed)
     end
+
+    it "round-trips RLEv2 runs that fall by the most that fits" do
+      falling = [5_i64, 0_i64, Int64::MIN, Int64::MIN, Int64::MIN]
+      encoded = ORC::IntegerRleV2.encode_bytes(falling, signed: true)
+      ORC::IntegerRleV2.decode(encoded, falling.size, signed: true).should eq(falling)
+      rising = [-3_i64, 0_i64, Int64::MAX, Int64::MAX]
+      encoded = ORC::IntegerRleV2.encode_bytes(rising, signed: true)
+      ORC::IntegerRleV2.decode(encoded, rising.size, signed: true).should eq(rising)
+    end
+
+    it "decodes RLEv2 from any value inside any kind of run" do
+      rle = ORC::IntegerRleV2
+      io = IO::Memory.new
+      values = Array(Int64).new
+      rle.encode_short_repeat(-7_i64, 5, signed: true, io: io)
+      values.concat(Array.new(5, -7_i64))
+      direct = Array(Int64).new(100) { |i| (i &* 7919 % 301).to_i64 - 150 }
+      rle.encode_direct(direct, 0, direct.size, signed: true, io: io)
+      values.concat(direct)
+      patched = Array(Int64).new(200) { |i| i == 90 ? 1_000_000_i64 : (i % 50).to_i64 }
+      rle.try_encode_patched_base(patched, 0, patched.size, signed: true, io: io).should be_true
+      values.concat(patched)
+      rle.encode_delta_fixed(1000_i64, -5_i64, 25, signed: true, io: io)
+      values.concat(Array.new(25) { |i| 1000_i64 - 5 * i })
+      delta = Array(Int64).new(150) { |i| (i * i).to_i64 }
+      rle.encode_delta(delta, 0, delta.size, signed: true, io: io)
+      values.concat(delta)
+      bytes = io.to_slice
+
+      {0, 1, 4, 5, 6, 104, 105, 195, 304, 305, 329, 330, 331, 332, 479}.each do |skip|
+        {1, 2, 30, values.size - skip}.each do |count|
+          next if skip + count > values.size
+          # One guard value on each side shows that nothing is written outside the target.
+          wide = Array(Int64).new(count + 2, 99_i64)
+          rle.decode_into(bytes, 0, skip, count, true, wide.to_unsafe + 1)
+          wide.should eq([99_i64] + values[skip, count] + [99_i64])
+          narrow = Array(Int32).new(count + 2, 99)
+          rle.decode_into(bytes, 0, skip, count, true, narrow.to_unsafe + 1)
+          narrow.should eq([99] + values[skip, count].map(&.to_i32) + [99])
+        end
+      end
+
+      target = Array(Int64).new(values.size, 0_i64)
+      {0, 1, 2, bytes.size - 1}.each do |size|
+        expect_raises(ORC::FormatError) { rle.decode_into(bytes[0, size], 0, 3, values.size - 3, true, target.to_unsafe) }
+      end
+      expect_raises(ORC::FormatError) { rle.decode_into(bytes, 0, 481, 1, true, target.to_unsafe) }
+    end
   end
 
   describe "Full column types, DICTIONARY_V2 strings, compression, and zero leaks" do

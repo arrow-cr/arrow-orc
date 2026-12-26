@@ -1,12 +1,12 @@
 name: arrow-orc
-version: 1.0.0
+version: 1.0.1
 authors:
   - Stephen Belanger
 
 description: |
-  Pure-Crystal Apache ORC v0.12 columnar file reader and writer (Protobuf
-  metadata, NONE/ZLIB/SNAPPY compression chunks, Byte/Boolean/Integer RLE v1 & v2,
-  DICTIONARY_V2 strings, stripe/row-group pruning, projection pushdown, and
+  Apache ORC v0.12 columnar file reader and writer (Protobuf metadata,
+  ZLIB/SNAPPY/LZ4/ZSTD compression, Byte/Boolean/Integer RLE v1 & v2,
+  DICTIONARY_V2 strings, decimals, nested types, bloom filters, stripe/row-group pruning, projection pushdown, and
   off-GC Arrow RecordBatch streaming) under `Arrow::ORC`.
 
 dependencies:
@@ -30,6 +30,9 @@ dependencies:
     version: ~> 1.0.0
   snappy:
     github: compress-cr/snappy
+    version: ~> 1.0.0
+  zstd:
+    github: compress-cr/zstd
     version: ~> 1.0.0
   protobuf:
     github: Qard/protobuf.cr

@@ -6,9 +6,11 @@ require "arrow-stats"
 require "object-store"
 require "protobuf"
 require "snappy"
+require "zstd"
 
 require "./arrow/orc/proto"
 require "./arrow/orc/compression"
+require "./arrow/orc/encryption"
 require "./arrow/orc/rle"
 require "./arrow/orc/writer"
 require "./arrow/orc/reader"
@@ -16,7 +18,7 @@ require "./arrow/orc/format"
 
 # Apache Arrow for Crystal namespace.
 module Arrow
-  # Pure-Crystal Apache ORC v0.12 columnar file reader, writer, Protobuf
+  # Apache ORC v0.12 columnar file reader, writer, Protobuf
   # metadata codec, and `Arrow::File::Format` implementation for Crystal Arrow.
   #
   # ```
@@ -47,6 +49,6 @@ module Arrow
   # ```
   module ORC
     # Semantic version of the `arrow-orc` shard.
-    VERSION = "1.0.0"
+    VERSION = "1.0.1"
   end
 end

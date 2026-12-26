@@ -162,3 +162,154 @@ describe Arrow::ORC::Format do
     end
   end
 end
+
+describe "Arrow::ORC::Format#write_stream" do
+  it "closes the stream when it refuses the schema" do
+    pool = Arrow::MemoryPool.new
+    column = Arrow::Decimal128Array.from_values([1_i128], 38, -2, pool: pool)
+    schema = Arrow::Schema.new([Arrow::Field.new("a", column.data_type, nullable: true)])
+    batch = Arrow::RecordBatch.new(schema, [column] of Arrow::ColumnArray)
+    stream = Arrow::ArrayBatchStream.from_retained(schema, [batch])
+    batch.release
+    expect_raises(Arrow::ORC::UnsupportedError) { Arrow::ORC::Format.new.write_stream(IO::Memory.new, stream) }
+    pool.live_allocations.should eq 0
+  end
+end
+
+# One of its reads fails, those after it work again.
+private class FlakyIO < IO
+  getter reads = 0
+
+  def initialize(bytes : Bytes, @fail_at : Int32)
+    @io = IO::Memory.new(bytes, writable: false)
+  end
+
+  def read(slice : Bytes) : Int32
+    @reads += 1
+    raise IO::Error.new("connection lost") if @reads == @fail_at
+    @io.read(slice)
+  end
+
+  def write(slice : Bytes) : Nil
+    raise IO::Error.new("read-only")
+  end
+
+  delegate seek, pos, size, to: @io
+end
+
+# Goes on after errors. Returns the number of rows, or `nil` if the stream did not end well.
+private def rows_with_retries(stream : Arrow::BatchStream) : Int32?
+  rows = 0
+  5.times do
+    while batch = stream.next_batch
+      rows += batch.row_count
+      batch.release
+    end
+    return rows
+  rescue IO::Error | Arrow::Error
+  end
+  nil
+ensure
+  stream.close
+end
+
+# One of its writes fails after half of the bytes, those after it work again.
+private class FlakySink < IO
+  getter bytes = IO::Memory.new
+  getter writes = 0
+
+  def initialize(@fail_at : Int32)
+  end
+
+  def write(slice : Bytes) : Nil
+    @writes += 1
+    if @writes == @fail_at
+      @bytes.write(slice[0, slice.size // 2])
+      raise IO::Error.new("disk full")
+    end
+    @bytes.write(slice)
+  end
+
+  def read(slice : Bytes) : Int32
+    raise IO::Error.new("write-only")
+  end
+end
+
+describe "ORC files and failing IOs" do
+  pool = Arrow::MemoryPool.new
+  schema = Arrow::Schema.new([
+    Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
+    Arrow::Field.new("name", Arrow::DataType.utf8_view),
+  ])
+  batches = ->(count : Int32) do
+    Array.new(count) do |k|
+      Arrow::RecordBatch.new(schema, [
+        Arrow::Int64Array.from_values(Array.new(40) { |i| (k * 40 + i).to_i64 }, pool: pool),
+        Arrow::Utf8ViewArray.from_nullable(Array.new(40) { |i| i % 7 == 0 ? nil : "a longer name #{i}" }, pool: pool),
+      ] of Arrow::ColumnArray)
+    end
+  end
+  options = Arrow::ORC::WriterOptions.new(stripe_rows: 40)
+
+  it "does not go on with later rows after a failed read" do
+    source = batches.call(3)
+    bytes = Arrow::ORC::OrcWriter.write_batches(source, schema, options, pool)
+    source.each(&.release)
+    format = Arrow::ORC::Format.new(pool: pool)
+    flaky = FlakyIO.new(bytes, -1)
+    rows_with_retries(format.open_stream(flaky)).should eq(120)
+    flaky.reads.should be > 3
+    (1..flaky.reads).each do |call|
+      stream = begin
+        format.open_stream(FlakyIO.new(bytes, call))
+      rescue IO::Error | Arrow::Error
+        next
+      end
+      rows_with_retries(stream).should be_nil
+    end
+    pool.live_allocations.should eq(0)
+  end
+
+  it "makes no readable file without some of the rows after a failed write" do
+    source = batches.call(4)
+    write = ->(sink : FlakySink, memory : Arrow::MemoryPool) do
+      writer = Arrow::ORC::OrcWriter.new(sink, schema, options, memory)
+      source.each do |batch|
+        writer.write_batch(batch)
+      rescue IO::Error | Arrow::Error
+      end
+      begin
+        writer.close
+      rescue IO::Error | Arrow::Error
+      end
+  rescue IO::Error
+      # Not even the magic bytes were written.
+    end
+    rows = ->(sink : FlakySink) do
+      found = Arrow::ORC::Reader.read_all(IO::Memory.new(sink.bytes.to_slice), pool: pool)
+      found.sum(&.row_count).tap { found.each(&.release) }
+    end
+    whole = FlakySink.new(-1)
+    write.call(whole, pool)
+    rows.call(whole).should eq(160)
+    (1..whole.writes).each do |call|
+      sink = FlakySink.new(call)
+      write.call(sink, pool)
+      expect_raises(Arrow::Error) { rows.call(sink) }
+    end
+
+    # The third batch, of which only some rows are active, needs memory to be compacted.
+    active = Arrow::SelectionVector.from_indices(Array.new(39, &.to_u32), pool)
+    whole_batch = source[2]
+    source[2] = whole_batch.with_selection(active, pool)
+    whole_batch.release
+    active.release
+    small = Arrow::MemoryPool.new(limit_bytes: 300)
+    sink = FlakySink.new(-1)
+    write.call(sink, small)
+    expect_raises(Arrow::Error) { rows.call(sink) }
+    small.live_allocations.should eq(0)
+    source.each(&.release)
+    pool.live_allocations.should eq(0)
+  end
+end

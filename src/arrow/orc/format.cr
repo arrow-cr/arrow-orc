@@ -35,10 +35,19 @@ module Arrow
       # `Arrow::MemoryPool` used for scratch and temporary buffers during writes.
       getter pool : Arrow::MemoryPool
 
-      # Creates a new ORC format adapter with optional `writer_options` and `pool`.
+      # Keys for the encrypted columns of the files that are read.
+      getter keys : KeyProvider?
+
+      # What to do with encrypted columns without a key.
+      getter masked : MaskedColumns
+
+      # Creates a new ORC format adapter with optional `writer_options` and `pool`, and the
+      # `keys` for encrypted files.
       def initialize(
         @writer_options : WriterOptions = WriterOptions.new,
         @pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
+        @keys : KeyProvider? = nil,
+        @masked : MaskedColumns = MaskedColumns::Read,
       )
       end
 
@@ -55,7 +64,7 @@ module Arrow
       # Reads and returns parsed ORC file metadata (`OrcFileMeta`) from `io`
       # without decoding stripe data.
       def read_metadata(io : IO) : OrcFileMeta
-        OrcReader.read_file_meta(io)
+        OrcReader.read_file_meta(io, keys: @keys, masked: @masked)
       end
 
       # Opens a pull-based `Arrow::BatchStream` over an ORC file in `io`, applying
@@ -81,7 +90,8 @@ module Arrow
       def open_stream(io : IO, options : Arrow::File::ReadOptions) : Arrow::BatchStream
         options.cancellation.try(&.check!)
 
-        meta = OrcReader.read_file_meta(io)
+        meta = read_metadata(io)
+        meta.check_masked(options.projection, options.predicates)
         if empty = preflight_stream(meta.schema, options)
           return empty
         end
@@ -107,28 +117,30 @@ module Arrow
         writer = OrcWriter.new(io, schema, @writer_options, @pool)
         begin
           batches.each { |b| writer.write_batch(b) }
-        ensure
           writer.close
+        ensure
+          writer.abort
         end
       end
 
       # Consumes every batch from `stream`, writes them to `io` as an ORC file,
       # releases each consumed batch, and returns the total number of rows written.
       def write_stream(io : IO, stream : Arrow::BatchStream) : Int64
+        # The stream is closed even if there is no writer for its schema.
         writer = OrcWriter.new(io, stream.schema, @writer_options, @pool)
         total_rows = 0_i64
-        begin
-          stream.each_batch do |batch|
-            begin
-              total_rows += writer.write_batch(batch)
-            ensure
-              batch.release
-            end
+        stream.each_batch do |batch|
+          begin
+            total_rows += writer.write_batch(batch)
+          ensure
+            batch.release
           end
-          total_rows
-        ensure
-          writer.close
         end
+        writer.close
+        total_rows
+      ensure
+        writer.try(&.abort)
+        stream.close
       end
     end
   end

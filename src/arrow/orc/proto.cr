@@ -1,4 +1,6 @@
 require "protobuf"
+require "./decimal_text"
+require "./bloom_filter"
 
 module Arrow
   module ORC
@@ -14,12 +16,21 @@ module Arrow
     class UnsupportedError < Error
     end
 
+    # :nodoc:
+    def self.enum_from_wire(type : T.class, value : UInt32) : T forall T
+      T.from_value?(value) || raise UnsupportedError.new("Unsupported ORC #{T.name.split("::").last}: #{value}")
+    end
+
+    # `PostScript#writer_version` of new files: that of ORC 1.6 and later, whose
+    # decimal statistics and UTC bloom filters readers rely on.
+    CURRENT_WRITER_VERSION = 9_u32
+
     # 3-byte leading Apache ORC file header magic (`"ORC"`).
     ORC_MAGIC = Bytes['O'.ord.to_u8, 'R'.ord.to_u8, 'C'.ord.to_u8]
 
     # ORC compression codecs (`orc_proto.proto` `enum CompressionKind`).
     #
-    # `None`, `Zlib`, and `Snappy` are implemented by `CompressionChunkCodec`.
+    # `CompressionChunkCodec` reads and writes all of them.
     enum CompressionKind : UInt32
       None   = 0
       Zlib   = 1
@@ -49,6 +60,15 @@ module Arrow
       Date      = 15
       Varchar   = 16
       Char      = 17
+
+      # Timestamp denoting a UTC instant (`Timestamp` denotes a wall clock).
+      TimestampInstant = 18
+
+      # Well-known binary geometry with planar edges.
+      Geometry = 19
+
+      # Well-known binary geometry with spherical edges.
+      Geography = 20
     end
 
     # ORC stripe stream kinds (`orc_proto.proto` `enum Stream.Kind`).
@@ -60,6 +80,20 @@ module Arrow
       DictionaryCount = 4
       Secondary       = 5
       RowIndex        = 6
+      BloomFilter     = 7
+      BloomFilterUtf8 = 8
+
+      # Placeholders for the streams of `StripeFooter#encryption`.
+      EncryptedIndex =  9
+      EncryptedData  = 10
+
+      # Statistics of an encrypted column, stored in the file tail.
+      StripeStatistics = 100
+
+      # Whether streams of this kind are stored before the data of the stripe.
+      def index? : Bool
+        row_index? || bloom_filter? || bloom_filter_utf8? || encrypted_index?
+      end
     end
 
     # ORC column encoding kinds (`orc_proto.proto` `enum ColumnEncoding.Kind`).
@@ -202,8 +236,20 @@ module Arrow
       # Total byte length across all non-null string values, or `nil` if unset.
       property sum : Int64?
 
+      # Truncated lower bound that replaces a `minimum` longer than 1024 bytes.
+      property lower_bound : String?
+
+      # Upper bound that replaces a `maximum` longer than 1024 bytes.
+      property upper_bound : String?
+
       # Creates string column statistics with optional `minimum`, `maximum`, and total byte `sum`.
-      def initialize(@minimum : String? = nil, @maximum : String? = nil, @sum : Int64? = nil)
+      def initialize(
+        @minimum : String? = nil,
+        @maximum : String? = nil,
+        @sum : Int64? = nil,
+        @lower_bound : String? = nil,
+        @upper_bound : String? = nil,
+      )
       end
 
       # :nodoc:
@@ -217,6 +263,76 @@ module Arrow
         if v = @sum
           w.write_sint64_field(3, v, emit_default: true)
         end
+        if v = @lower_bound
+          w.write_string_field(4, v, emit_empty: true)
+        end
+        if v = @upper_bound
+          w.write_string_field(5, v, emit_empty: true)
+        end
+      end
+
+      # Longest minimum or maximum recorded in bytes. Longer ones are truncated
+      # to a lower or upper bound.
+      MAX_BYTES_RECORDED = 1024
+
+      # Creates statistics from the smallest and largest value, truncating long ones.
+      def self.bounded(minimum : Bytes, maximum : Bytes, sum : Int64) : StringStatistics
+        stats = new(sum: sum)
+        if minimum.size <= MAX_BYTES_RECORDED
+          stats.minimum = String.new(minimum)
+        else
+          stats.lower_bound = String.new(prefix(minimum))
+        end
+        if maximum.size <= MAX_BYTES_RECORDED
+          stats.maximum = String.new(maximum)
+        else
+          stats.upper_bound = successor(String.new(prefix(maximum)))
+        end
+        stats
+      end
+
+      # A value that no string is smaller than, if known.
+      def lowest : String?
+        @minimum || @lower_bound
+      end
+
+      # A value that no string is greater than, if known.
+      def highest : String?
+        @maximum || @upper_bound
+      end
+
+      # Combines the bounds of both statistics.
+      def merge_bounds(other : StringStatistics, sum : Int64?) : StringStatistics
+        merged = StringStatistics.new(sum: sum)
+        if (a = lowest) && (b = other.lowest)
+          source = a <= b ? self : other
+          merged.minimum = source.minimum
+          merged.lower_bound = source.lower_bound
+        end
+        if (a = highest) && (b = other.highest)
+          source = a >= b ? self : other
+          merged.maximum = source.maximum
+          merged.upper_bound = source.upper_bound
+        end
+        merged
+      end
+
+      # Cuts `bytes` before the character that crosses `MAX_BYTES_RECORDED`.
+      private def self.prefix(bytes : Bytes) : Bytes
+        size = MAX_BYTES_RECORDED
+        while size > MAX_BYTES_RECORDED - 4 && bytes[size] & 0xC0 == 0x80
+          size -= 1
+        end
+        bytes[0, size]
+      end
+
+      # The smallest string of at most the same length above all that start with `text`.
+      private def self.successor(text : String) : String?
+        return nil unless text.valid_encoding?
+        text = text.rstrip(Char::MAX)
+        return nil if text.empty?
+        next_char = text[-1] == '\u{D7FF}' ? '\u{E000}' : text[-1] + 1
+        text.rchop + next_char
       end
 
       # Serializes this `StringStatistics` message to Protobuf wire bytes.
@@ -229,15 +345,19 @@ module Arrow
         min_v : String? = nil
         max_v : String? = nil
         sum_v : Int64? = nil
+        lower : String? = nil
+        upper : String? = nil
         r.each_field do |fn, wt|
           case fn
           when 1 then min_v = r.read_string
           when 2 then max_v = r.read_string
           when 3 then sum_v = r.read_sint64
+          when 4 then lower = r.read_string
+          when 5 then upper = r.read_string
           else        r.skip_field(wt, fn)
           end
         end
-        new(min_v, max_v, sum_v)
+        new(min_v, max_v, sum_v, lower, upper)
       end
 
       # Decodes a `StringStatistics` message from Protobuf wire `bytes`.
@@ -397,17 +517,32 @@ module Arrow
       # Optional sub-millisecond nanosecond component of the maximum timestamp.
       property maximum_nanos : Int32?
 
+      # Minimum in milliseconds relative to the epoch in the timezone of the writer, which
+      # versions before ORC 1.5 recorded instead of `minimum_utc`, or `nil` if unset.
+      getter minimum_local : Int64?
+
+      # Maximum in milliseconds like `minimum_local`, or `nil` if unset.
+      getter maximum_local : Int64?
+
       # Creates timestamp column statistics with optional UTC millisecond bounds and nanos.
       def initialize(
         @minimum_utc : Int64? = nil,
         @maximum_utc : Int64? = nil,
         @minimum_nanos : Int32? = nil,
         @maximum_nanos : Int32? = nil,
+        @minimum_local : Int64? = nil,
+        @maximum_local : Int64? = nil,
       )
       end
 
       # :nodoc:
       def encode_to(w : Protobuf::FastWriterRef) : Nil
+        if v = @minimum_local
+          w.write_sint64_field(1, v, emit_default: true)
+        end
+        if v = @maximum_local
+          w.write_sint64_field(2, v, emit_default: true)
+        end
         if v = @minimum_utc
           w.write_sint64_field(3, v, emit_default: true)
         end
@@ -415,10 +550,10 @@ module Arrow
           w.write_sint64_field(4, v, emit_default: true)
         end
         if v = @minimum_nanos
-          w.write_uint32_field(5, v.to_u32, emit_default: true)
+          w.write_int32_field(5, v, emit_default: true)
         end
         if v = @maximum_nanos
-          w.write_uint32_field(6, v.to_u32, emit_default: true)
+          w.write_int32_field(6, v, emit_default: true)
         end
       end
 
@@ -433,22 +568,157 @@ module Arrow
         max_utc : Int64? = nil
         min_ns : Int32? = nil
         max_ns : Int32? = nil
+        min_local : Int64? = nil
+        max_local : Int64? = nil
         r.each_field do |fn, wt|
           case fn
-          when 1 then min_utc ||= r.read_sint64
-          when 2 then max_utc ||= r.read_sint64
+          when 1 then min_local = r.read_sint64
+          when 2 then max_local = r.read_sint64
           when 3 then min_utc = r.read_sint64
           when 4 then max_utc = r.read_sint64
-          when 5 then min_ns = r.read_uint32.to_i32
-          when 6 then max_ns = r.read_uint32.to_i32
+          when 5 then min_ns = r.read_int32
+          when 6 then max_ns = r.read_int32
           else        r.skip_field(wt, fn)
           end
         end
-        new(min_utc, max_utc, min_ns, max_ns)
+        new(min_utc, max_utc, min_ns, max_ns, min_local, max_local)
       end
 
       # Decodes a `TimestampStatistics` message from Protobuf wire `bytes`.
       def self.decode(bytes : Bytes) : TimestampStatistics
+        decode(Protobuf::SliceReader.new(bytes))
+      rescue ex : Protobuf::Error
+        raise FormatError.new(ex.message)
+      end
+    end
+
+    # ORC decimal column statistics (`orc_proto.proto` `message DecimalStatistics`),
+    # stored as decimal strings such as `"-12.5"`.
+    struct DecimalStatistics
+      # Smallest value observed, or `nil` if unset.
+      property minimum : String?
+
+      # Largest value observed, or `nil` if unset.
+      property maximum : String?
+
+      # Sum of the values, or `nil` if unset or too large for a decimal.
+      property sum : String?
+
+      # Creates decimal column statistics with optional `minimum`, `maximum`, and `sum`.
+      def initialize(@minimum : String? = nil, @maximum : String? = nil, @sum : String? = nil)
+      end
+
+      # :nodoc:
+      def encode_to(w : Protobuf::FastWriterRef) : Nil
+        if v = @minimum
+          w.write_string_field(1, v, emit_empty: true)
+        end
+        if v = @maximum
+          w.write_string_field(2, v, emit_empty: true)
+        end
+        if v = @sum
+          w.write_string_field(3, v, emit_empty: true)
+        end
+      end
+
+      # Serializes this `DecimalStatistics` message to Protobuf wire bytes.
+      def encode : Bytes
+        Protobuf.encode_fast { |w| encode_to(w) }
+      end
+
+      # :nodoc:
+      def self.decode(r : Protobuf::SliceReader) : DecimalStatistics
+        min_v : String? = nil
+        max_v : String? = nil
+        sum_v : String? = nil
+        r.each_field do |fn, wt|
+          case fn
+          when 1 then min_v = r.read_string
+          when 2 then max_v = r.read_string
+          when 3 then sum_v = r.read_string
+          else        r.skip_field(wt, fn)
+          end
+        end
+        new(min_v, max_v, sum_v)
+      end
+
+      # Decodes a `DecimalStatistics` message from Protobuf wire `bytes`.
+      def self.decode(bytes : Bytes) : DecimalStatistics
+        decode(Protobuf::SliceReader.new(bytes))
+      rescue ex : Protobuf::Error
+        raise FormatError.new(ex.message)
+      end
+
+      # Merges two statistics of columns with the same type.
+      def merge(other : DecimalStatistics) : DecimalStatistics
+        DecimalStatistics.new(
+          pick(minimum, other.minimum, -1),
+          pick(maximum, other.maximum, 1),
+          (a = sum) && (b = other.sum) ? DecimalText.add(a, b) : nil,
+        )
+      end
+
+      private def pick(a : String?, b : String?, sign : Int32) : String?
+        return b if a.nil?
+        return a if b.nil?
+        order = DecimalText.compare(a, b)
+        # An unreadable bound makes the merged bound unknown.
+        return nil if order.nil?
+        order * sign >= 0 ? a : b
+      end
+    end
+
+    # ORC list and map column statistics (`orc_proto.proto` `message CollectionStatistics`).
+    struct CollectionStatistics
+      # Fewest elements in one value, or `nil` if unset.
+      property min_children : UInt64?
+
+      # Most elements in one value, or `nil` if unset.
+      property max_children : UInt64?
+
+      # Total number of elements, or `nil` if unset.
+      property total_children : UInt64?
+
+      # Creates collection statistics with optional element counts.
+      def initialize(@min_children : UInt64? = nil, @max_children : UInt64? = nil, @total_children : UInt64? = nil)
+      end
+
+      # :nodoc:
+      def encode_to(w : Protobuf::FastWriterRef) : Nil
+        if v = @min_children
+          w.write_uint64_field(1, v, emit_default: true)
+        end
+        if v = @max_children
+          w.write_uint64_field(2, v, emit_default: true)
+        end
+        if v = @total_children
+          w.write_uint64_field(3, v, emit_default: true)
+        end
+      end
+
+      # Serializes this `CollectionStatistics` message to Protobuf wire bytes.
+      def encode : Bytes
+        Protobuf.encode_fast { |w| encode_to(w) }
+      end
+
+      # :nodoc:
+      def self.decode(r : Protobuf::SliceReader) : CollectionStatistics
+        min_v : UInt64? = nil
+        max_v : UInt64? = nil
+        total : UInt64? = nil
+        r.each_field do |fn, wt|
+          case fn
+          when 1 then min_v = r.read_uint64
+          when 2 then max_v = r.read_uint64
+          when 3 then total = r.read_uint64
+          else        r.skip_field(wt, fn)
+          end
+        end
+        new(min_v, max_v, total)
+      end
+
+      # Decodes a `CollectionStatistics` message from Protobuf wire `bytes`.
+      def self.decode(bytes : Bytes) : CollectionStatistics
         decode(Protobuf::SliceReader.new(bytes))
       rescue ex : Protobuf::Error
         raise FormatError.new(ex.message)
@@ -492,6 +762,12 @@ module Arrow
       # Optional timestamp statistics (for `Timestamp` columns).
       property timestamp_statistics : TimestampStatistics?
 
+      # Optional decimal statistics (for `Decimal` columns).
+      property decimal_statistics : DecimalStatistics?
+
+      # Optional element counts (for `List` and `Map` columns).
+      property collection_statistics : CollectionStatistics?
+
       # Whether at least one null value occurred in the covered scope.
       property? has_null : Bool
 
@@ -506,6 +782,8 @@ module Arrow
         @binary_statistics : BinaryStatistics? = nil,
         @timestamp_statistics : TimestampStatistics? = nil,
         @has_null : Bool = false,
+        @decimal_statistics : DecimalStatistics? = nil,
+        @collection_statistics : CollectionStatistics? = nil,
       )
       end
 
@@ -524,6 +802,9 @@ module Arrow
         if s = @bucket_statistics
           w.write_message(5) { |sw| s.encode_to(sw) }
         end
+        if s = @decimal_statistics
+          w.write_message(6) { |sw| s.encode_to(sw) }
+        end
         if s = @date_statistics
           w.write_message(7) { |sw| s.encode_to(sw) }
         end
@@ -534,6 +815,9 @@ module Arrow
           w.write_message(9) { |sw| s.encode_to(sw) }
         end
         w.write_bool_field(10, @has_null, emit_default: true)
+        if s = @collection_statistics
+          w.write_message(12) { |sw| s.encode_to(sw) }
+        end
       end
 
       # Serializes this `ColumnStatistics` message to Protobuf wire bytes.
@@ -543,7 +827,8 @@ module Arrow
 
       # :nodoc:
       def self.decode(r : Protobuf::SliceReader) : ColumnStatistics
-        cs = new
+        # Writers that omit `hasNull` may still have stored nulls.
+        cs = new(has_null: true)
         r.each_field do |fn, wt|
           case fn
           when  1 then cs.number_of_values = r.read_uint64
@@ -551,10 +836,12 @@ module Arrow
           when  3 then cs.double_statistics = DoubleStatistics.decode(r.read_sub_reader)
           when  4 then cs.string_statistics = StringStatistics.decode(r.read_sub_reader)
           when  5 then cs.bucket_statistics = BucketStatistics.decode(r.read_sub_reader)
+          when  6 then cs.decimal_statistics = DecimalStatistics.decode(r.read_sub_reader)
           when  7 then cs.date_statistics = DateStatistics.decode(r.read_sub_reader)
           when  8 then cs.binary_statistics = BinaryStatistics.decode(r.read_sub_reader)
           when  9 then cs.timestamp_statistics = TimestampStatistics.decode(r.read_sub_reader)
           when 10 then cs.has_null = r.read_bool
+          when 12 then cs.collection_statistics = CollectionStatistics.decode(r.read_sub_reader)
           else         r.skip_field(wt, fn)
           end
         end
@@ -577,7 +864,7 @@ module Arrow
           if ci = @int_statistics
             min_v = merge_min(ci.minimum, oi.minimum)
             max_v = merge_max(ci.maximum, oi.maximum)
-            sum_v = (ci.sum && oi.sum) ? (ci.sum.not_nil! &+ oi.sum.not_nil!) : nil
+            sum_v = add_sums(ci.sum, oi.sum)
             @int_statistics = IntegerStatistics.new(min_v, max_v, sum_v)
           else
             @int_statistics = oi
@@ -596,11 +883,8 @@ module Arrow
         end
         if os = other.string_statistics
           if cs = @string_statistics
-            @string_statistics = StringStatistics.new(
-              merge_min(cs.minimum, os.minimum),
-              merge_max(cs.maximum, os.maximum),
-              (cs.sum && os.sum) ? (cs.sum.not_nil! &+ os.sum.not_nil!) : nil,
-            )
+            sum = (a = cs.sum) && (b = os.sum) ? add_sums(a, b) : nil
+            @string_statistics = cs.merge_bounds(os, sum)
           else
             @string_statistics = os
           end
@@ -624,9 +908,25 @@ module Arrow
         end
         if ob = other.binary_statistics
           if cb = @binary_statistics
-            @binary_statistics = BinaryStatistics.new((cb.sum && ob.sum) ? (cb.sum.not_nil! &+ ob.sum.not_nil!) : nil)
+            @binary_statistics = BinaryStatistics.new(add_sums(cb.sum, ob.sum))
           else
             @binary_statistics = ob
+          end
+        end
+        if od = other.decimal_statistics
+          cd = @decimal_statistics
+          @decimal_statistics = cd ? cd.merge(od) : od
+        end
+        if oc = other.collection_statistics
+          if cc = @collection_statistics
+            total = (a = cc.total_children) && (b = oc.total_children) ? a &+ b : nil
+            @collection_statistics = CollectionStatistics.new(
+              merge_min(cc.min_children, oc.min_children),
+              merge_max(cc.max_children, oc.max_children),
+              total,
+            )
+          else
+            @collection_statistics = oc
           end
         end
         if ot = other.timestamp_statistics
@@ -639,6 +939,13 @@ module Arrow
             @timestamp_statistics = ot
           end
         end
+      end
+
+      # ORC omits sums that do not fit in 64 bits.
+      private def add_sums(a : Int64?, b : Int64?) : Int64?
+        return nil if a.nil? || b.nil?
+        total = a &+ b
+        ((a ^ total) & (b ^ total)) < 0 ? nil : total
       end
 
       private def merge_min(a, b)
@@ -751,6 +1058,63 @@ module Arrow
       end
     end
 
+    # Bloom filters of one column in a stripe, one per row group (`orc_proto.proto`
+    # `message BloomFilterIndex`).
+    struct BloomFilterIndex
+      # Bloom filter of each row group.
+      property filters : Array(BloomFilter)
+
+      # Creates an index holding the bloom filter of each row group.
+      def initialize(@filters : Array(BloomFilter) = [] of BloomFilter)
+      end
+
+      # Serializes this `BloomFilterIndex` message to Protobuf wire bytes.
+      def encode : Bytes
+        Protobuf.encode_fast do |w|
+          @filters.each do |filter|
+            w.write_message(1) do |sw|
+              sw.write_uint32_field(1, filter.hash_functions.to_u32, emit_default: true)
+              sw.write_bytes_field(3, filter.to_bytes, emit_empty: true)
+            end
+          end
+        end
+      end
+
+      # Decodes a `BloomFilterIndex` message from Protobuf wire `bytes`.
+      def self.decode(bytes : Bytes) : BloomFilterIndex
+        filters = [] of BloomFilter
+        r = Protobuf::SliceReader.new(bytes)
+        r.each_field do |fn, wt|
+          next r.skip_field(wt, fn) unless fn == 1
+          functions = 0_u32
+          words = [] of UInt64
+          packed : Bytes? = nil
+          prerelease = false
+          sub = r.read_sub_reader
+          sub.each_field do |sfn, swt|
+            case sfn
+            when 1 then functions = sub.read_uint32
+            when 2 then sub.read_packed_fixed64s(swt, into: words)
+            when 3
+              if swt == 2
+                packed = sub.read_bytes
+              else
+                # Early Hive filters had other fields. Zero functions mark them unusable.
+                prerelease = true
+                sub.skip_field(swt, sfn)
+              end
+            else sub.skip_field(swt, sfn)
+            end
+          end
+          functions = 0_u32 if prerelease
+          filters << (packed ? BloomFilter.from_bytes(packed, functions) : BloomFilter.new(words, functions))
+        end
+        new(filters)
+      rescue ex : Protobuf::Error
+        raise FormatError.new(ex.message)
+      end
+    end
+
     # Metadata entry describing a single stream inside a stripe (`orc_proto.proto` `message Stream`).
     struct StreamInfo
       # Logical stream kind (`Present`, `Data`, `Length`, `DictionaryData`, `Secondary`, `RowIndex`, etc.).
@@ -785,7 +1149,7 @@ module Arrow
         len = 0_u64
         r.each_field do |fn, wt|
           case fn
-          when 1 then kind = StreamKind.from_value(r.read_uint32)
+          when 1 then kind = ORC.enum_from_wire(StreamKind, r.read_uint32)
           when 2 then col = r.read_uint32
           when 3 then len = r.read_uint64
           else        r.skip_field(wt, fn)
@@ -810,14 +1174,25 @@ module Arrow
       # Number of distinct entries in the column's dictionary when dictionary-encoded (`0` otherwise).
       property dictionary_size : UInt32
 
+      # Version of the values hashed into the column's bloom filters: `1` for UTF-8
+      # strings and UTC timestamps, `nil` for older files.
+      property bloom_encoding : UInt32?
+
       # Creates a `ColumnEncoding` descriptor with `kind` and optional `dictionary_size`.
-      def initialize(@kind : ColumnEncodingKind = ColumnEncodingKind::DirectV2, @dictionary_size : UInt32 = 0_u32)
+      def initialize(
+        @kind : ColumnEncodingKind = ColumnEncodingKind::DirectV2,
+        @dictionary_size : UInt32 = 0_u32,
+        @bloom_encoding : UInt32? = nil,
+      )
       end
 
       # :nodoc:
       def encode_to(w : Protobuf::FastWriterRef) : Nil
         w.write_uint32_field(1, @kind.value, emit_default: true)
         w.write_uint32_field(2, @dictionary_size) if @dictionary_size > 0_u32
+        if v = @bloom_encoding
+          w.write_uint32_field(3, v, emit_default: true)
+        end
       end
 
       # Serializes this `ColumnEncoding` message to Protobuf wire bytes.
@@ -829,14 +1204,16 @@ module Arrow
       def self.decode(r : Protobuf::SliceReader) : ColumnEncoding
         kind = ColumnEncodingKind::Direct
         dict_size = 0_u32
+        bloom : UInt32? = nil
         r.each_field do |fn, wt|
           case fn
-          when 1 then kind = ColumnEncodingKind.from_value(r.read_uint32)
+          when 1 then kind = ORC.enum_from_wire(ColumnEncodingKind, r.read_uint32)
           when 2 then dict_size = r.read_uint32
+          when 3 then bloom = r.read_uint32
           else        r.skip_field(wt, fn)
           end
         end
-        new(kind, dict_size)
+        new(kind, dict_size, bloom)
       end
 
       # Decodes a `ColumnEncoding` message from Protobuf wire `bytes`.
@@ -844,6 +1221,39 @@ module Arrow
         decode(Protobuf::SliceReader.new(bytes))
       rescue ex : Protobuf::Error
         raise FormatError.new(ex.message)
+      end
+    end
+
+    # Streams and column encodings of an encrypted column and those below it in a stripe
+    # (`orc_proto.proto` `message StripeEncryptionVariant`).
+    struct StripeEncryptionVariant
+      # The encrypted streams, first the indexes and then the data.
+      property streams : Array(StreamInfo)
+
+      # Encodings of the encrypted column and of all columns below it.
+      property columns : Array(ColumnEncoding)
+
+      # Creates the description of the encrypted streams of a stripe.
+      def initialize(@streams : Array(StreamInfo) = [] of StreamInfo, @columns : Array(ColumnEncoding) = [] of ColumnEncoding)
+      end
+
+      # :nodoc:
+      def encode_to(w : Protobuf::FastWriterRef) : Nil
+        @streams.each { |s| w.write_message(1) { |sw| s.encode_to(sw) } }
+        @columns.each { |c| w.write_message(2) { |sw| c.encode_to(sw) } }
+      end
+
+      # :nodoc:
+      def self.decode(r : Protobuf::SliceReader) : StripeEncryptionVariant
+        variant = new
+        r.each_field do |fn, wt|
+          case fn
+          when 1 then variant.streams << StreamInfo.decode(r.read_sub_reader)
+          when 2 then variant.columns << ColumnEncoding.decode(r.read_sub_reader)
+          else        r.skip_field(wt, fn)
+          end
+        end
+        variant
       end
     end
 
@@ -871,11 +1281,15 @@ module Arrow
       # Optional IANA timezone name used by the writer when encoding timestamps.
       property writer_timezone : String?
 
+      # The encrypted columns, one for each of `Encryption#variants`.
+      property encryption : Array(StripeEncryptionVariant)
+
       # Creates a `StripeFooter` with `streams`, `columns`, and `writer_timezone`.
       def initialize(
         @streams : Array(StreamInfo) = [] of StreamInfo,
         @columns : Array(ColumnEncoding) = [] of ColumnEncoding,
         @writer_timezone : String? = "UTC",
+        @encryption : Array(StripeEncryptionVariant) = [] of StripeEncryptionVariant,
       )
       end
 
@@ -886,6 +1300,7 @@ module Arrow
         if tz = @writer_timezone
           w.write_string_field(3, tz, emit_empty: true)
         end
+        @encryption.each { |v| w.write_message(4) { |sw| v.encode_to(sw) } }
       end
 
       # Serializes this `StripeFooter` message to Protobuf wire bytes.
@@ -898,15 +1313,17 @@ module Arrow
         streams = [] of StreamInfo
         columns = [] of ColumnEncoding
         tz : String? = nil
+        encryption = [] of StripeEncryptionVariant
         r.each_field do |fn, wt|
           case fn
           when 1 then streams << StreamInfo.decode(r.read_sub_reader)
           when 2 then columns << ColumnEncoding.decode(r.read_sub_reader)
           when 3 then tz = r.read_string
+          when 4 then encryption << StripeEncryptionVariant.decode(r.read_sub_reader)
           else        r.skip_field(wt, fn)
           end
         end
-        new(streams, columns, tz)
+        new(streams, columns, tz, encryption)
       end
 
       # Decodes a `StripeFooter` message from Protobuf wire `bytes`.
@@ -934,6 +1351,14 @@ module Arrow
       # Number of rows stored in this stripe.
       property number_of_rows : UInt64
 
+      # Number that the encryption of the stripe depends on. If unset, it is one more than
+      # that of the previous stripe.
+      property encrypt_stripe_id : UInt64?
+
+      # Encrypted local keys, one for each of `Encryption#variants`, or none if those of
+      # the previous stripe are used.
+      property encrypted_local_keys : Array(Bytes)
+
       # Creates a `StripeInformation` entry locating a stripe in an ORC file.
       def initialize(
         @offset : UInt64 = 0_u64,
@@ -941,6 +1366,8 @@ module Arrow
         @data_length : UInt64 = 0_u64,
         @footer_length : UInt64 = 0_u64,
         @number_of_rows : UInt64 = 0_u64,
+        @encrypt_stripe_id : UInt64? = nil,
+        @encrypted_local_keys : Array(Bytes) = [] of Bytes,
       )
       end
 
@@ -951,6 +1378,10 @@ module Arrow
         w.write_uint64_field(3, @data_length, emit_default: true)
         w.write_uint64_field(4, @footer_length, emit_default: true)
         w.write_uint64_field(5, @number_of_rows, emit_default: true)
+        if v = @encrypt_stripe_id
+          w.write_uint64_field(6, v, emit_default: true)
+        end
+        @encrypted_local_keys.each { |key| w.write_bytes_field(7, key, emit_empty: true) }
       end
 
       # Serializes this `StripeInformation` message to Protobuf wire bytes.
@@ -965,6 +1396,8 @@ module Arrow
         data_len = 0_u64
         footer_len = 0_u64
         rows = 0_u64
+        stripe_id : UInt64? = nil
+        keys = [] of Bytes
         r.each_field do |fn, wt|
           case fn
           when 1 then offset = r.read_uint64
@@ -972,10 +1405,12 @@ module Arrow
           when 3 then data_len = r.read_uint64
           when 4 then footer_len = r.read_uint64
           when 5 then rows = r.read_uint64
+          when 6 then stripe_id = r.read_uint64
+          when 7 then keys << r.read_bytes.dup
           else        r.skip_field(wt, fn)
           end
         end
-        new(offset, index_len, data_len, footer_len, rows)
+        new(offset, index_len, data_len, footer_len, rows, stripe_id, keys)
       end
 
       # Decodes a `StripeInformation` message from Protobuf wire `bytes`.
@@ -1006,6 +1441,9 @@ module Arrow
       # Optional decimal scale for `Decimal` types.
       property scale : UInt32?
 
+      # Annotations such as `iceberg.id`.
+      property attributes : Hash(String, String)?
+
       # Creates an `OrcType` schema node with the given `kind` and optional attributes.
       def initialize(
         @kind : TypeKind,
@@ -1014,6 +1452,7 @@ module Arrow
         @maximum_length : UInt32? = nil,
         @precision : UInt32? = nil,
         @scale : UInt32? = nil,
+        @attributes : Hash(String, String)? = nil,
       )
       end
 
@@ -1031,6 +1470,12 @@ module Arrow
         if v = @scale
           w.write_uint32_field(6, v, emit_default: true)
         end
+        @attributes.try &.each do |key, value|
+          w.write_message(7) do |sw|
+            sw.write_string_field(1, key, emit_empty: true)
+            sw.write_string_field(2, value, emit_empty: true)
+          end
+        end
       end
 
       # Serializes this `OrcType` message to Protobuf wire bytes.
@@ -1046,18 +1491,30 @@ module Arrow
         max_len : UInt32? = nil
         prec : UInt32? = nil
         sc : UInt32? = nil
+        attributes : Hash(String, String)? = nil
         r.each_field do |fn, wt|
           case fn
-          when 1 then kind = TypeKind.from_value(r.read_uint32)
+          when 1 then kind = ORC.enum_from_wire(TypeKind, r.read_uint32)
           when 2 then r.read_packed_uint32s(wt, into: subtypes)
           when 3 then field_names << r.read_string
           when 4 then max_len = r.read_uint32
           when 5 then prec = r.read_uint32
           when 6 then sc = r.read_uint32
-          else        r.skip_field(wt, fn)
+          when 7
+            key = value = ""
+            sub = r.read_sub_reader
+            sub.each_field do |sfn, swt|
+              case sfn
+              when 1 then key = sub.read_string
+              when 2 then value = sub.read_string
+              else        sub.skip_field(swt, sfn)
+              end
+            end
+            (attributes ||= {} of String => String)[key] = value
+          else r.skip_field(wt, fn)
           end
         end
-        new(kind, subtypes, field_names, max_len, prec, sc)
+        new(kind, subtypes, field_names, max_len, prec, sc, attributes)
       end
 
       # Decodes an `OrcType` message from Protobuf wire `bytes`.
@@ -1146,6 +1603,171 @@ module Arrow
       end
     end
 
+    # Ciphers of encrypted columns (`orc_proto.proto` `enum EncryptionAlgorithm`).
+    enum EncryptionAlgorithm : UInt32
+      # An algorithm that is not known. Its columns are read as their masked values.
+      Unknown   = 0
+      AesCtr128 = 1
+      AesCtr256 = 2
+
+      # Size of the keys in bytes.
+      def key_size : Int32
+        case self
+        in .unknown?    then 0
+        in .aes_ctr128? then 16
+        in .aes_ctr256? then 32
+        end
+      end
+    end
+
+    # Services that encrypt the local keys of files (`orc_proto.proto` `enum KeyProviderKind`).
+    enum KeyProviderKind : UInt32
+      Unknown = 0
+      Hadoop  = 1
+      Aws     = 2
+      Gcp     = 3
+      Azure   = 4
+    end
+
+    # A master key that a file names (`orc_proto.proto` `message EncryptionKey`).
+    record EncryptionKey,
+      name : String,
+      version : UInt32,
+      algorithm : EncryptionAlgorithm,
+      # What encrypted the local keys with it.
+      provider : KeyProviderKind = KeyProviderKind::Hadoop do
+      # Appends the name and version, such as `pii@0`.
+      def to_s(io : IO) : Nil
+        io << name << '@' << version
+      end
+    end
+
+    # How the values of columns were masked for readers without the key (`orc_proto.proto`
+    # `message DataMask`).
+    record DataMask,
+      # `nullify`, `redact`, `sha256`, or the name of another mask.
+      name : String,
+      parameters : Array(String),
+      # Ids of the columns it was applied to.
+      columns : Array(UInt32)
+
+    # An encrypted column with those below it (`orc_proto.proto` `message EncryptionVariant`).
+    record EncryptionVariant,
+      # Id of the column.
+      root : UInt32,
+      # Index of its key in `Encryption#keys`.
+      key : UInt32,
+      # Encrypted local key of the statistics.
+      encrypted_key : Bytes,
+      # Streams with the encrypted statistics of the stripes, one for each column.
+      stripe_statistics : Array(StreamInfo),
+      # Encrypted statistics of the file.
+      file_statistics : Bytes
+
+    # The encrypted columns of a file (`orc_proto.proto` `message Encryption`).
+    class Encryption
+      # The masks of the encrypted columns.
+      getter masks = [] of DataMask
+
+      # The master keys.
+      getter keys = [] of EncryptionKey
+
+      # The encrypted columns.
+      getter variants = [] of EncryptionVariant
+
+      # :nodoc:
+      def encode_to(w : Protobuf::FastWriterRef) : Nil
+        @masks.each do |mask|
+          w.write_message(1) do |sw|
+            sw.write_string_field(1, mask.name, emit_empty: true)
+            mask.parameters.each { |text| sw.write_string_field(2, text, emit_empty: true) }
+            sw.write_packed_uint32_field(3, mask.columns)
+          end
+        end
+        @keys.each do |key|
+          w.write_message(2) do |sw|
+            sw.write_string_field(1, key.name, emit_empty: true)
+            sw.write_uint32_field(2, key.version, emit_default: true)
+            sw.write_uint32_field(3, key.algorithm.value, emit_default: true)
+          end
+        end
+        @variants.each do |variant|
+          w.write_message(3) do |sw|
+            sw.write_uint32_field(1, variant.root, emit_default: true)
+            sw.write_uint32_field(2, variant.key, emit_default: true)
+            sw.write_bytes_field(3, variant.encrypted_key, emit_empty: true)
+            variant.stripe_statistics.each { |stream| sw.write_message(4) { |ssw| stream.encode_to(ssw) } }
+            sw.write_bytes_field(5, variant.file_statistics, emit_empty: true)
+          end
+        end
+        @keys.first?.try { |key| w.write_uint32_field(4, key.provider.value, emit_default: true) }
+      end
+
+      # :nodoc:
+      def self.decode(r : Protobuf::SliceReader) : Encryption
+        encryption = new
+        provider = KeyProviderKind::Unknown
+        r.each_field do |fn, wt|
+          case fn
+          when 1 then encryption.masks << decode_mask(r.read_sub_reader)
+          when 2 then encryption.keys << decode_key(r.read_sub_reader)
+          when 3 then encryption.variants << decode_variant(r.read_sub_reader)
+          when 4 then provider = KeyProviderKind.from_value?(r.read_uint32) || KeyProviderKind::Unknown
+          else        r.skip_field(wt, fn)
+          end
+        end
+        encryption.keys.map! { |key| key.copy_with(provider: provider) }
+        encryption
+      end
+
+      private def self.decode_mask(r : Protobuf::SliceReader) : DataMask
+        name = ""
+        parameters = [] of String
+        columns = [] of UInt32
+        r.each_field do |fn, wt|
+          case fn
+          when 1 then name = r.read_string
+          when 2 then parameters << r.read_string
+          when 3 then r.read_packed_uint32s(wt, into: columns)
+          else        r.skip_field(wt, fn)
+          end
+        end
+        DataMask.new(name, parameters, columns)
+      end
+
+      private def self.decode_key(r : Protobuf::SliceReader) : EncryptionKey
+        name = ""
+        version = 0_u32
+        algorithm = EncryptionAlgorithm::Unknown
+        r.each_field do |fn, wt|
+          case fn
+          when 1 then name = r.read_string
+          when 2 then version = r.read_uint32
+          when 3 then algorithm = EncryptionAlgorithm.from_value?(r.read_uint32) || EncryptionAlgorithm::Unknown
+          else        r.skip_field(wt, fn)
+          end
+        end
+        EncryptionKey.new(name, version, algorithm)
+      end
+
+      private def self.decode_variant(r : Protobuf::SliceReader) : EncryptionVariant
+        root = key = 0_u32
+        encrypted_key = file_statistics = Bytes.empty
+        stripe_statistics = [] of StreamInfo
+        r.each_field do |fn, wt|
+          case fn
+          when 1 then root = r.read_uint32
+          when 2 then key = r.read_uint32
+          when 3 then encrypted_key = r.read_bytes.dup
+          when 4 then stripe_statistics << StreamInfo.decode(r.read_sub_reader)
+          when 5 then file_statistics = r.read_bytes.dup
+          else        r.skip_field(wt, fn)
+          end
+        end
+        EncryptionVariant.new(root, key, encrypted_key, stripe_statistics, file_statistics)
+      end
+    end
+
     # Top-level ORC file footer (`orc_proto.proto` `message Footer`) holding
     # stripe locations, schema types, user metadata, row count, and file-level statistics.
     #
@@ -1182,6 +1804,17 @@ module Arrow
       # Number of rows per row-index group (`0` if row indexes are omitted).
       property row_index_stride : UInt32
 
+      # Implementation that wrote the file (`0` Java, `1` C++, `2` Presto, `3` Go,
+      # `4` Trino, `5` cuDF), or `nil` if unset.
+      property writer : UInt32?
+
+      # Version of the software that wrote the file, or `nil` if unset.
+      property software_version : String?
+
+      # The encrypted columns of the file and their keys, or `nil` if there are none.
+      # `OrcFileMeta#encrypted_columns` tells which of them can be read.
+      property encryption : Encryption?
+
       # Creates a `Footer` message with the specified layout, schema, metadata, and statistics.
       def initialize(
         @header_length : UInt64 = 3_u64,
@@ -1192,7 +1825,16 @@ module Arrow
         @number_of_rows : UInt64 = 0_u64,
         @statistics : Array(ColumnStatistics) = [] of ColumnStatistics,
         @row_index_stride : UInt32 = 10_000_u32,
+        @writer : UInt32? = nil,
+        @software_version : String? = nil,
+        @encryption : Encryption? = nil,
       )
+      end
+
+      # Whether some columns of the file are encrypted. Without their keys, they are read as
+      # their masked values, which are nulls unless the writer chose another mask.
+      def encrypted? : Bool
+        !@encryption.nil?
       end
 
       # :nodoc:
@@ -1210,6 +1852,15 @@ module Arrow
         w.write_uint64_field(6, @number_of_rows, emit_default: true)
         @statistics.each { |cs| w.write_message(7) { |sw| cs.encode_to(sw) } }
         w.write_uint32_field(8, @row_index_stride, emit_default: true)
+        if v = @writer
+          w.write_uint32_field(9, v, emit_default: true)
+        end
+        if v = @encryption
+          w.write_message(10) { |sw| v.encode_to(sw) }
+        end
+        if v = @software_version
+          w.write_string_field(12, v, emit_empty: true)
+        end
       end
 
       # Serializes this `Footer` message to Protobuf wire bytes.
@@ -1226,7 +1877,10 @@ module Arrow
         meta = {} of String => Bytes
         rows = 0_u64
         stats = [] of ColumnStatistics
-        stride = 10_000_u32
+        stride = 0_u32
+        writer : UInt32? = nil
+        version : String? = nil
+        encryption : Encryption? = nil
         r.each_field do |fn, wt|
           case fn
           when 1 then header_len = r.read_uint64
@@ -1245,13 +1899,16 @@ module Arrow
               end
             end
             meta[k] = v
-          when 6 then rows = r.read_uint64
-          when 7 then stats << ColumnStatistics.decode(r.read_sub_reader)
-          when 8 then stride = r.read_uint32
-          else        r.skip_field(wt, fn)
+          when  6 then rows = r.read_uint64
+          when  7 then stats << ColumnStatistics.decode(r.read_sub_reader)
+          when  8 then stride = r.read_uint32
+          when  9 then writer = r.read_uint32
+          when 10 then encryption = Encryption.decode(r.read_sub_reader)
+          when 12 then version = r.read_string
+          else         r.skip_field(wt, fn)
           end
         end
-        new(header_len, content_len, stripes, types, meta, rows, stats, stride)
+        new(header_len, content_len, stripes, types, meta, rows, stats, stride, writer, version, encryption)
       end
 
       # Decodes a `Footer` message from Protobuf wire `bytes`.
@@ -1296,6 +1953,9 @@ module Arrow
       # Trailing magic string (must be `"ORC"`).
       property magic : String
 
+      # Byte length of the encrypted stripe statistics before the `FileMetadata` section.
+      property stripe_statistics_length : UInt64
+
       # Creates a `PostScript` trailer message.
       def initialize(
         @footer_length : UInt64 = 0_u64,
@@ -1303,8 +1963,9 @@ module Arrow
         @compression_block_size : UInt64 = 262_144_u64,
         @version : Array(UInt32) = [0_u32, 12_u32],
         @metadata_length : UInt64 = 0_u64,
-        @writer_version : UInt32 = 6_u32,
+        @writer_version : UInt32 = CURRENT_WRITER_VERSION,
         @magic : String = "ORC",
+        @stripe_statistics_length : UInt64 = 0_u64,
       )
       end
 
@@ -1316,6 +1977,7 @@ module Arrow
         w.write_packed_uint32_field(4, @version)
         w.write_uint64_field(5, @metadata_length) if @metadata_length > 0_u64
         w.write_uint32_field(6, @writer_version, emit_default: true)
+        w.write_uint64_field(7, @stripe_statistics_length) if @stripe_statistics_length > 0_u64
         w.write_string_field(8000, @magic, emit_empty: true)
       end
 
@@ -1333,22 +1995,25 @@ module Arrow
         meta_len = 0_u64
         writer_ver = 0_u32
         magic = ""
+        statistics_len = 0_u64
         r.each_field do |fn, wt|
           case fn
           when    1 then footer_len = r.read_uint64
-          when    2 then comp = CompressionKind.from_value(r.read_uint32)
+          when    2 then comp = ORC.enum_from_wire(CompressionKind, r.read_uint32)
           when    3 then block_size = r.read_uint64
           when    4 then r.read_packed_uint32s(wt, into: version)
           when    5 then meta_len = r.read_uint64
           when    6 then writer_ver = r.read_uint32
+          when    7 then statistics_len = r.read_uint64
           when 8000 then magic = r.read_string
           else           r.skip_field(wt, fn)
           end
         end
-        unless magic == "ORC"
+        # Hive 0.11 left it out; `OrcReader` then expects it at the start of the file.
+        unless magic == "ORC" || magic.empty?
           raise FormatError.new("Invalid ORC PostScript magic: expected \"ORC\", got #{magic.inspect}")
         end
-        new(footer_len, comp, block_size, version, meta_len, writer_ver, magic)
+        new(footer_len, comp, block_size, version, meta_len, writer_ver, magic, statistics_len)
       end
 
       # Decodes a `PostScript` message from Protobuf wire `bytes`, raising `FormatError`

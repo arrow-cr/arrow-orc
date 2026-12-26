@@ -1,74 +1,118 @@
 require "arrow-array"
-require "compress/deflate"
 require "snappy"
 require "sync"
+require "zstd"
 require "./proto"
+require "./block_codecs"
+require "./raw_deflate"
 
 module Arrow
   module ORC
     # :nodoc:
-    # Reusable thread-safe scratch pool for ORC Snappy/Zlib compression & decompression.
+    # Reusable thread-safe scratch pool for ORC compression & decompression.
     class CompressionScratch
       MAX_POOLED = 16
+      private MAX_BUFFER = 4 * 1024 * 1024
       @@mutex = Sync::Mutex.new
       @@pool = [] of CompressionScratch
 
-      property snappy_ht : Slice(UInt16)? = nil
-      property comp_buf : Bytes = Bytes.empty
-      @zlib_io : IO::Memory? = nil
+      @snappy_table : Slice(UInt16)? = nil
+      @match_table : Slice(Int32)? = nil
+      @deflate = RawDeflate.new
+      @block = RawBuffer.new
+      # Decompressed streams, handed out by `#borrow_buffer`.
+      @buffers = [] of RawBuffer
 
       def self.acquire : CompressionScratch
         @@mutex.synchronize { @@pool.pop? } || new
       end
 
       def release : Nil
-        if io = @zlib_io
-          if io.bytesize > 4 * 1024 * 1024
-            @zlib_io = nil
-          else
-            io.clear
-          end
-        end
-        @comp_buf = Bytes.empty if @comp_buf.size > 4 * 1024 * 1024
+        @block.trim(MAX_BUFFER)
+        @buffers.each(&.trim(MAX_BUFFER))
         @@mutex.synchronize do
           @@pool << self if @@pool.size < MAX_POOLED
         end
       end
 
-      def compress_snappy(raw : Bytes) : Bytes
-        bound = ::Snappy.max_compressed_length(raw.size)
-        if @comp_buf.size < bound
-          @comp_buf = Bytes.new(Math.max(bound, @comp_buf.size * 2))
+      # Yields an empty buffer that is reused once the block returns.
+      def borrow_buffer(& : RawBuffer -> T) : T forall T
+        buffer = @buffers.pop? || RawBuffer.new
+        buffer.clear
+        begin
+          yield buffer
+        ensure
+          @buffers << buffer
         end
-        ht = @snappy_ht ||= Slice(UInt16).new(::Snappy::HASH_SIZE, 0_u16)
-        written = ::Snappy.compress_into(raw, @comp_buf.to_unsafe, ht)
-        @comp_buf[0, written]
-      rescue ex : ::Snappy::Error
-        raise FormatError.new(ex.message)
       end
 
-      def compress_zlib(raw : Bytes) : Bytes
-        io = @zlib_io ||= IO::Memory.new(raw.size)
-        io.clear
-        Compress::Deflate::Writer.open(io, level: 1) { |w| w.write(raw) }
-        io.to_slice
-      rescue ex : Compress::Deflate::Error
-        raise FormatError.new("ORC zlib deflate failed: #{ex.message}")
+      # Compresses one block. The result is valid until the next call.
+      def compress(raw : Bytes, kind : CompressionKind) : Bytes
+        @block.clear
+        case kind
+        when .zlib?
+          @deflate.compress(raw, @block)
+        when .snappy?
+          dst = @block.reserve(::Snappy.max_compressed_length(raw.size))
+          table = @snappy_table ||= Slice(UInt16).new(::Snappy::HASH_SIZE, 0_u16)
+          @block.advance(::Snappy.compress_into(raw, dst, table))
+        when .lz4?
+          dst = @block.reserve(Lz4Block.max_compressed_size(raw.size))
+          table = @match_table ||= Slice(Int32).new(Lz4Block::HASH_SIZE, -1)
+          @block.advance(Lz4Block.compress(raw, dst, table))
+        when .lzo?
+          dst = @block.reserve(LzoBlock.max_compressed_size(raw.size))
+          table = @match_table ||= Slice(Int32).new(LzoBlock::HASH_SIZE, -1)
+          @block.advance(LzoBlock.compress(raw, dst, table))
+        when .zstd?
+          bound = ::Zstd.compress_bound(raw.size)
+          @block.advance(::Zstd.compress_into(raw, Bytes.new(@block.reserve(bound), bound), ZSTD_LEVEL))
+        else
+          raise UnsupportedError.new("Cannot write ORC files with #{kind} compression")
+        end
+        @block.to_slice
+      rescue ex : ::Snappy::Error | ::Zstd::Error
+        raise FormatError.new("ORC #{kind} compression failed: #{ex.message}")
       end
 
-      def decompress_zlib_into(compressed : Bytes, io : IO::Memory) : Nil
-        return if compressed.empty?
-        Compress::Deflate::Reader.open(IO::Memory.new(compressed, writable: false)) { |r| IO.copy(r, io) }
-      rescue ex : Compress::Deflate::Error
-        raise FormatError.new("ORC zlib inflate failed: #{ex.message}")
+      private ZSTD_LEVEL = 1
+
+      # Appends the decompressed form of one block to `output`, which grows by at
+      # most `limit` bytes.
+      def decompress(block : Bytes, kind : CompressionKind, limit : Int32, output : RawBuffer) : Nil
+        return if block.empty?
+        case kind
+        when .zlib?
+          @deflate.decompress(block, output, limit)
+        when .snappy?
+          length = CompressionChunkCodec.snappy_uncompressed_length(block, limit)
+          output.advance(::Snappy.decompress_into(block, output.reserve(length), length))
+        when .lz4?
+          room = Math.min(limit.to_i64, block.size.to_i64 * 255).to_i32
+          output.advance(Lz4Block.decompress(block, output.reserve(room), room))
+        when .lzo?
+          room = Math.min(limit.to_i64, block.size.to_i64 * 255).to_i32
+          output.advance(LzoBlock.decompress(block, output.reserve(room), room))
+        when .zstd?
+          size = ::Zstd.decompressed_size(block)
+          raise FormatError.new("ORC zstd chunk of #{size} bytes exceeds the #{limit} byte compression block") if size && size > limit
+          room = size ? size.to_i32 : limit
+          output.advance(::Zstd.decompress_into(block, Bytes.new(output.reserve(room), room)))
+        else
+          raise UnsupportedError.new("Unsupported ORC compression codec: #{kind}")
+        end
+      rescue ex : ::Snappy::Error | ::Zstd::Error
+        raise FormatError.new("Corrupt ORC #{kind} chunk: #{ex.message}")
       end
     end
 
-    # Apache ORC v0.12 compression chunk codec (`NONE`, `ZLIB`, `SNAPPY`).
+    # Apache ORC v0.12 compression chunk codec (`NONE`, `ZLIB`, `SNAPPY`, `LZ4`,
+    # `LZO`, and `ZSTD`).
     #
     # Compressed streams consist of chunks with a 3-byte little-endian header:
     # `header = (compressed_length << 1) | (is_original ? 1 : 0)`.
-    # `ZLIB` uses raw RFC 1951 deflate; `SNAPPY` uses raw Snappy blocks.
+    # `ZLIB` uses raw RFC 1951 deflate; the other codecs use their raw block or
+    # frame format.
     #
     # ```
     # raw = ("apache-orc-data-" * 64).to_slice
@@ -87,6 +131,9 @@ module Arrow
 
       # Default uncompressed compression chunk size in bytes (256 KiB).
       DEFAULT_BLOCK_SIZE = 262_144 # 256 KiB
+
+      # Largest chunk length representable in the 23-bit ORC chunk header.
+      MAX_BLOCK_SIZE = 8_388_607
 
       # Tracks the mapping from raw uncompressed byte ranges to compressed chunk offsets.
       struct ChunkPos
@@ -126,12 +173,26 @@ module Arrow
       #
       # Splits `raw` into blocks of at most `block_size` bytes. When `kind` is
       # `CompressionKind::None`, writes `raw` verbatim without chunk headers.
+      #
+      # Yields the uncompressed size of each chunk before it is written.
       def write_compressed_chunks(
         io : IO,
         raw : Bytes,
         kind : CompressionKind,
         block_size : Int32 = DEFAULT_BLOCK_SIZE,
         scratch : CompressionScratch? = nil,
+      ) : Nil
+        write_compressed_chunks(io, raw, kind, block_size, scratch) { }
+      end
+
+      # :ditto:
+      def write_compressed_chunks(
+        io : IO,
+        raw : Bytes,
+        kind : CompressionKind,
+        block_size : Int32 = DEFAULT_BLOCK_SIZE,
+        scratch : CompressionScratch? = nil,
+        & : Int32 ->
       ) : Nil
         if kind.none?
           io.write(raw) unless raw.empty?
@@ -146,7 +207,8 @@ module Arrow
           while pos < n
             chunk_len = Math.min(block_size, n - pos)
             slice = raw[pos, chunk_len]
-            compressed = compress_block_with_scratch(slice, kind, sc)
+            yield chunk_len
+            compressed = sc.compress(slice, kind)
             if compressed.size < slice.size
               write_chunk_header(io, compressed.size, original: false)
               io.write(compressed)
@@ -188,7 +250,7 @@ module Arrow
             comp_start = io.size
             chunk_len = Math.min(block_size, n - pos)
             slice = raw[pos, chunk_len]
-            compressed = compress_block_with_scratch(slice, kind, sc)
+            compressed = sc.compress(slice, kind)
             if compressed.size < slice.size
               write_chunk_header(io, compressed.size, original: false)
               io.write(compressed)
@@ -205,165 +267,220 @@ module Arrow
         end
       end
 
+      # Metadata may take this much decompressed, or `MAX_METADATA_RATIO` times its
+      # compressed size if that is more.
+      private MAX_METADATA_BYTES = 64 * 1024 * 1024
+      private MAX_METADATA_RATIO = 64
+
+      # :nodoc:
+      # Like `#decompress_stream`, for metadata, which a small file cannot make very large.
+      def decompress_metadata(compressed : Bytes, kind : CompressionKind, block_size : Int32) : Bytes
+        return compressed if kind.none? || compressed.empty?
+        if original = single_original_chunk(compressed)
+          return original
+        end
+        limit = Math.max(MAX_METADATA_BYTES.to_i64, compressed.size.to_i64 * MAX_METADATA_RATIO)
+        with_scratch do |scratch|
+          scratch.borrow_buffer do |buffer|
+            decompress_stream_into(buffer, compressed, kind, block_size, scratch, limit)
+            raise FormatError.new("ORC metadata of #{compressed.size} bytes expands to more than #{limit}") if buffer.size > limit
+            buffer.to_slice.dup
+          end
+        end
+      end
+
       # Decompresses an ORC chunked stream produced with `kind` into raw bytes.
       #
       # Returns `compressed` unchanged when `kind` is `CompressionKind::None` or
-      # when `compressed` is empty. Raises `FormatError` on truncated headers or
-      # corrupt payloads, and `UnsupportedError` for unsupported codecs.
-      def decompress_stream(compressed : Bytes, kind : CompressionKind) : Bytes
+      # when `compressed` is empty. Raises `FormatError` on truncated headers,
+      # corrupt payloads, and chunks larger than `block_size`.
+      def decompress_stream(compressed : Bytes, kind : CompressionKind, block_size : Int32 = MAX_BLOCK_SIZE) : Bytes
         return compressed if kind.none? || compressed.empty?
-
-        n = compressed.size
-        raise FormatError.new("Truncated ORC compression chunk header at offset 0") if n < 3
-        p = compressed.to_unsafe
-        header0 = p[0].to_u32 | (p[1].to_u32 << 8) | (p[2].to_u32 << 16)
-        is_orig0 = (header0 & 1_u32) != 0_u32
-        len0 = (header0 >> 1).to_i32
-        raise FormatError.new("Truncated ORC compression chunk payload (#{len0} bytes at 3/#{n})") if 3 + len0 > n
-
-        # Fast path: single-chunk stream (avoids IO::Memory allocation and extra memcpy!)
-        if 3 + len0 == n
-          payload = compressed[3, len0]
-          if is_orig0
-            return payload
-          elsif kind.snappy?
-            begin
-              return ::Snappy.decompress(payload)
-            rescue ex : ::Snappy::Error
-              raise FormatError.new(ex.message)
-            end
-          elsif kind.zlib?
-            begin
-              return Compress::Deflate::Reader.open(IO::Memory.new(payload, writable: false), &.getb_to_end)
-            rescue ex : Compress::Deflate::Error
-              raise FormatError.new("ORC zlib inflate failed: #{ex.message}")
-            end
+        if original = single_original_chunk(compressed)
+          return original
+        end
+        with_scratch do |scratch|
+          scratch.borrow_buffer do |buffer|
+            decompress_stream_into(buffer, compressed, kind, block_size, scratch)
+            buffer.to_slice.dup
           end
         end
+      end
 
-        # Multi-chunk Snappy fast path: pre-calculate exact uncompressed length and decompress directly
-        if kind.snappy?
-          total_uncomp = compute_snappy_stream_uncompressed_size(compressed)
-          return Bytes.empty if total_uncomp == 0
-          dst = Bytes.new(total_uncomp)
-          decompress_snappy_stream_into(compressed, dst.to_unsafe, total_uncomp)
-          return dst
-        end
-
-        io = IO::Memory.new(n * 4)
-        sc = CompressionScratch.acquire
-        begin
-          pos = 0
-          while pos < n
-            raise FormatError.new("Truncated ORC compression chunk header at offset #{pos}") if pos + 3 > n
-            header = p[pos].to_u32 | (p[pos + 1].to_u32 << 8) | (p[pos + 2].to_u32 << 16)
-            pos += 3
-            is_original = (header & 1_u32) != 0_u32
-            chunk_len = (header >> 1).to_i32
-            raise FormatError.new("Truncated ORC compression chunk payload (#{chunk_len} bytes at #{pos}/#{n})") if pos + chunk_len > n
-            payload = compressed[pos, chunk_len]
-            pos += chunk_len
-            if is_original
-              io.write(payload)
-            elsif kind.zlib?
-              sc.decompress_zlib_into(payload, io)
-            else
-              raise UnsupportedError.new("Unsupported ORC compression codec: #{kind}")
-            end
+      # :nodoc:
+      # Appends the decompressed chunks of `compressed` to `output`, until that has more
+      # than `needed` bytes.
+      def decompress_stream_into(
+        output : RawBuffer,
+        compressed : Bytes,
+        kind : CompressionKind,
+        block_size : Int32,
+        scratch : CompressionScratch,
+        needed : Int64 = Int64::MAX,
+      ) : Nil
+        each_chunk(compressed) do |payload, original|
+          if original
+            output.append(payload)
+          else
+            scratch.decompress(payload, kind, block_size, output)
           end
-        ensure
-          sc.release
+          return if output.size > needed
         end
-        io.to_slice
+      end
+
+      # :nodoc:
+      # The chunk that two consecutive parts of a stream share.
+      class SharedChunk
+        @position = -1_i64
+        @bytes = RawBuffer.new
+
+        def [](position : Int64) : Bytes?
+          @bytes.to_slice if position == @position
+        end
+
+        def []=(position : Int64, bytes : Bytes) : Nil
+          return if position == @position
+          @bytes.clear
+          @bytes.append(bytes)
+          @position = position
+        end
+
+        def release : Nil
+          @bytes.free
+          @position = -1_i64
+        end
+      end
+
+      # :nodoc:
+      # Like `#decompress_stream_into` for the part of a stream that starts at chunk
+      # `offset`. Stops once it has `needed` bytes from chunk `last` on, which is kept
+      # in `shared`, or more than `total` bytes.
+      def decompress_part_into(
+        output : RawBuffer,
+        compressed : Bytes,
+        kind : CompressionKind,
+        block_size : Int32,
+        scratch : CompressionScratch,
+        offset : Int64,
+        last : Int64,
+        needed : Int32,
+        shared : SharedChunk?,
+        total : Int64,
+      ) : Nil
+        mark = 0
+        each_chunk(compressed, partial: true) do |payload, original|
+          position = offset + (payload.to_unsafe - compressed.to_unsafe) - 3
+          mark = output.size if position == last
+          if known = shared.try(&.[position])
+            output.append(known)
+          elsif original
+            output.append(payload)
+          else
+            scratch.decompress(payload, kind, block_size, output)
+          end
+          return if output.size > total
+          next if position < last
+          shared[position] = output.to_slice + mark if shared && position == last
+          return if output.size - mark >= needed
+        end
       end
 
       # Decompresses an ORC stream directly into a newly allocated `AlignedBuffer` from `pool`,
-      # avoiding intermediate GC `Bytes` copies for Snappy and uncompressed streams.
+      # avoiding intermediate GC `Bytes` copies. It may stop after more than `needed` bytes.
       def decompress_stream_to_aligned(
         compressed : Bytes,
         kind : CompressionKind,
         pool : Arrow::MemoryPool,
+        block_size : Int32 = MAX_BLOCK_SIZE,
+        needed : Int64 = Int64::MAX,
       ) : {Arrow::AlignedBuffer, Int32}
-        if compressed.empty?
-          return {Arrow::AlignedBuffer.allocate(0_i64, pool: pool, zero: false), 0}
-        end
-
-        if kind.none?
-          buf = Arrow::AlignedBuffer.allocate(compressed.size.to_i64, pool: pool, zero: false)
-          Intrinsics.memcpy(buf.data_ptr.as(Void*), compressed.to_unsafe.as(Void*), compressed.size.to_u64, false)
-          return {buf, compressed.size}
-        end
-
-        if kind.snappy?
-          total_uncomp = compute_snappy_stream_uncompressed_size(compressed)
-          buf = Arrow::AlignedBuffer.allocate(total_uncomp.to_i64, pool: pool, zero: false)
-          begin
-            decompress_snappy_stream_into(compressed, buf.data_ptr, total_uncomp) if total_uncomp > 0
-            return {buf, total_uncomp}
-          rescue ex
-            buf.release
-            raise ex
+        return copy_to_aligned(compressed, pool) if kind.none? || compressed.empty?
+        return snappy_to_aligned(compressed, pool, block_size) if kind.snappy?
+        with_scratch do |scratch|
+          scratch.borrow_buffer do |buffer|
+            decompress_stream_into(buffer, compressed, kind, block_size, scratch, needed)
+            copy_to_aligned(buffer.to_slice, pool)
           end
         end
-
-        raw = decompress_stream(compressed, kind)
-        buf = Arrow::AlignedBuffer.allocate(raw.size.to_i64, pool: pool, zero: false)
-        if raw.size > 0
-          Intrinsics.memcpy(buf.data_ptr.as(Void*), raw.to_unsafe.as(Void*), raw.size.to_u64, false)
-        end
-        {buf, raw.size}
       end
 
-      private def compute_snappy_stream_uncompressed_size(compressed : Bytes) : Int32
-        p = compressed.to_unsafe
-        n = compressed.size
-        pos = 0
+      # :nodoc:
+      # Snappy expands at most 64 bytes per 3-byte copy element, so a larger claim is
+      # corrupt and must be rejected before allocating for it.
+      def snappy_uncompressed_length(chunk : Bytes, limit : Int32) : Int32
+        length = ::Snappy.uncompressed_length(chunk)
+        if length > limit || length.to_i64 > chunk.size.to_i64 * 64
+          raise FormatError.new("Invalid Snappy uncompressed length #{length} for #{chunk.size} bytes")
+        end
+        length
+      end
+
+      private def with_scratch(& : CompressionScratch -> T) : T forall T
+        scratch = CompressionScratch.acquire
+        begin
+          yield scratch
+        ensure
+          scratch.release
+        end
+      end
+
+      private def copy_to_aligned(bytes : Bytes, pool : Arrow::MemoryPool) : {Arrow::AlignedBuffer, Int32}
+        buf = Arrow::AlignedBuffer.allocate(bytes.size.to_i64, pool: pool, zero: false)
+        buf.data_ptr.copy_from(bytes.to_unsafe, bytes.size)
+        {buf, bytes.size}
+      end
+
+      private def snappy_to_aligned(compressed : Bytes, pool : Arrow::MemoryPool, block_size : Int32) : {Arrow::AlignedBuffer, Int32}
         total = 0
-        while pos < n
-          raise FormatError.new("Truncated ORC compression chunk header at offset #{pos}") if pos + 3 > n
-          header = p[pos].to_u32 | (p[pos + 1].to_u32 << 8) | (p[pos + 2].to_u32 << 16)
-          pos += 3
-          is_original = (header & 1_u32) != 0_u32
-          chunk_len = (header >> 1).to_i32
-          raise FormatError.new("Truncated ORC compression chunk payload (#{chunk_len} bytes at #{pos}/#{n})") if pos + chunk_len > n
-          if is_original
-            total += chunk_len
-          else
-            total += begin
-              ::Snappy.uncompressed_length(compressed[pos, chunk_len])
-            rescue ex : ::Snappy::Error
-              raise FormatError.new(ex.message)
+        each_chunk(compressed) do |payload, original|
+          total += original ? payload.size : snappy_uncompressed_length(payload, block_size)
+        end
+        buf = Arrow::AlignedBuffer.allocate(total.to_i64, pool: pool, zero: false)
+        begin
+          written = 0
+          each_chunk(compressed) do |payload, original|
+            if original
+              (buf.data_ptr + written).copy_from(payload.to_unsafe, payload.size)
+              written += payload.size
+            else
+              written += ::Snappy.decompress_into(payload, buf.data_ptr + written, total - written)
             end
           end
-          pos += chunk_len
+          {buf, written}
+        rescue ex
+          buf.release
+          raise ex
         end
-        total
+      rescue ex : ::Snappy::Error
+        raise FormatError.new("Corrupt ORC Snappy chunk: #{ex.message}")
       end
 
-      private def decompress_snappy_stream_into(compressed : Bytes, dst_ptr : Pointer(UInt8), dst_cap : Int32) : Int32
+      # Returns the content of a stream that is one uncompressed chunk.
+      private def single_original_chunk(compressed : Bytes) : Bytes?
+        return nil if compressed.size < 3 || compressed[0].bit(0) == 0
+        length = (IO::ByteFormat::LittleEndian.decode(UInt16, compressed).to_i32 | (compressed[2].to_i32 << 16)) >> 1
+        compressed[3, length] if 3 + length == compressed.size
+      end
+
+      private def each_chunk(compressed : Bytes, partial : Bool = false, & : Bytes, Bool ->) : Nil
         p = compressed.to_unsafe
         n = compressed.size
         pos = 0
-        out_pos = 0
         while pos < n
-          header = p[pos].to_u32 | (p[pos + 1].to_u32 << 8) | (p[pos + 2].to_u32 << 16)
-          pos += 3
-          is_original = (header & 1_u32) != 0_u32
-          chunk_len = (header >> 1).to_i32
-          if is_original
-            Intrinsics.memcpy((dst_ptr + out_pos).as(Void*), (p + pos).as(Void*), chunk_len.to_u64, false)
-            out_pos += chunk_len
-          else
-            written = begin
-              ::Snappy.decompress_into(compressed[pos, chunk_len], dst_ptr + out_pos, dst_cap - out_pos)
-            rescue ex : ::Snappy::Error
-              raise FormatError.new(ex.message)
-            end
-            out_pos += written
+          if pos + 3 > n
+            return if partial
+            raise FormatError.new("Truncated ORC compression chunk header at offset #{pos}")
           end
-          pos += chunk_len
+          header = p[pos].to_i32 | (p[pos + 1].to_i32 << 8) | (p[pos + 2].to_i32 << 16)
+          pos += 3
+          length = header >> 1
+          if length > n - pos
+            return if partial
+            raise FormatError.new("Truncated ORC compression chunk payload (#{length} bytes at #{pos}/#{n})")
+          end
+          yield compressed[pos, length], header.odd?
+          pos += length
         end
-        out_pos
       end
 
       private def write_chunk_header(io : IO, length : Int32, original : Bool) : Nil
@@ -371,17 +488,6 @@ module Arrow
         io.write_byte((header & 0xFF_u32).to_u8)
         io.write_byte(((header >> 8) & 0xFF_u32).to_u8)
         io.write_byte(((header >> 16) & 0xFF_u32).to_u8)
-      end
-
-      private def compress_block_with_scratch(raw : Bytes, kind : CompressionKind, sc : CompressionScratch) : Bytes
-        case kind
-        when .zlib?
-          sc.compress_zlib(raw)
-        when .snappy?
-          sc.compress_snappy(raw)
-        else
-          raise UnsupportedError.new("Unsupported ORC compression codec: #{kind}")
-        end
       end
     end
   end

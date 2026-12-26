@@ -770,7 +770,7 @@ module Arrow
         (2...length).each do |k|
           diff = values[offset + k] &- values[offset + k - 1]
           all_same = false if diff != delta_base
-          mag = delta_base < 0 ? (-diff).to_u64! : diff.to_u64!
+          mag = delta_base < 0 ? 0_u64 &- diff.to_u64! : diff.to_u64!
           deltas << mag
           b = bits_required(mag)
           max_bits = b if b > max_bits
@@ -927,7 +927,7 @@ module Arrow
 
         # Write bit-packed patches (`pgw + pw` bits per patch)
         unless gaps.empty?
-          patch_entry_width = pgw + pw
+          _, patch_entry_width = closest_fixed_bits(pgw + pw)
           pack_bits(io, patch_entry_width, gaps.size) do |k|
             (gaps[k].to_u64 << pw) | pvals[k]
           end
@@ -958,23 +958,46 @@ module Arrow
         dst : Pointer(T),
       ) : Nil forall T
         return if count == 0
-        if skip == 0
-          decode_into_noskip(src.to_unsafe + start_pos, src.to_unsafe + src.size, count, signed, dst)
-        else
-          total = skip + count
-          tmp = Slice(T).new(total)
-          decode_into_noskip(src.to_unsafe + start_pos, src.to_unsafe + src.size, total, signed, tmp.to_unsafe)
-          Intrinsics.memcpy(dst.as(Void*), (tmp.to_unsafe + skip).as(Void*), (count * sizeof(T)).to_u64, false)
+        raise FormatError.new("Invalid RLEv2 run position #{skip}") if skip < 0 || skip > MAX_SCOPE
+        s = src.to_unsafe + start_pos
+        s_end = src.to_unsafe + src.size
+        # A batch may start inside a run. Only the runs up to that value go through a
+        # temporary; the rest is decoded in place.
+        while skip > 0
+          run_len = run_length(s, s_end)
+          run = uninitialized StaticArray(T, MAX_SCOPE)
+          s = decode_into_noskip(s, s_end, run_len, signed, run.to_unsafe)
+          if skip >= run_len
+            skip -= run_len
+            next
+          end
+          take = Math.min(run_len - skip, count)
+          Intrinsics.memcpy(dst.as(Void*), (run.to_unsafe + skip).as(Void*), (take * sizeof(T)).to_u64, false)
+          dst += take
+          count -= take
+          skip = 0
         end
+        decode_into_noskip(s, s_end, count, signed, dst)
       end
 
+      # Number of values in the run whose header is at `s`.
+      private def run_length(s : Pointer(UInt8), s_end : Pointer(UInt8)) : Int32
+        raise FormatError.new("Unexpected EOF decoding ORC RLEv2") if s >= s_end
+        b0 = s.value
+        return (b0 & 0x07_u8).to_i32 + 3 if b0 < 0x40_u8
+        raise FormatError.new("Truncated RLEv2 run header") if s + 1 >= s_end
+        (((b0 & 0x01_u8).to_i32 << 8) | s[1].to_i32) + 1
+      end
+
+      # Returns the position after the last run read, which is only meaningful when `count`
+      # ends at the end of a run.
       private def decode_into_noskip(
         s : Pointer(UInt8),
         s_end : Pointer(UInt8),
         count : Int32,
         signed : Bool,
         dst : Pointer(T),
-      ) : Nil forall T
+      ) : Pointer(UInt8) forall T
         out_idx = 0
         fb_tbl = FB_TO_BW.to_unsafe
 
@@ -1100,8 +1123,11 @@ module Arrow
             s = unpack_u64_into(s, s_end, bw, run_len, unpacked.to_unsafe)
 
             if pll > 0
+              raise FormatError.new("Invalid RLEv2 PATCHED_BASE patch width (#{pgw} + #{pw} > 64)") if pgw + pw > 64
               patches = StaticArray(UInt64, 32).new(0_u64)
-              s = unpack_u64_into(s, s_end, pgw + pw, pll, patches.to_unsafe)
+              # Patch entries are packed at the closest fixed bit width, not at pgw + pw.
+              _, patch_entry_width = closest_fixed_bits(pgw + pw)
+              s = unpack_u64_into(s, s_end, patch_entry_width, pll, patches.to_unsafe)
               patch_idx = 0
               patch_mask = pw >= 64 ? UInt64::MAX : ((1_u64 << pw) - 1_u64)
               k = 0
@@ -1128,6 +1154,7 @@ module Arrow
             out_idx += take
           end
         end
+        s
       end
 
       @[AlwaysInline]
@@ -1573,7 +1600,7 @@ module Arrow
       ORC_EPOCH_SECONDS = 1_420_070_400_i64
 
       # :nodoc:
-      POW10 = StaticArray(Int64, 8).new do |i|
+      POW10 = StaticArray(Int64, 9).new do |i|
         v = 1_i64
         i.times { v *= 10_i64 }
         v
@@ -1584,6 +1611,7 @@ module Arrow
       def encode_nanos(nanos : Int32) : Int64
         return 0_i64 if nanos == 0
         zeros = 0
+        return nanos.to_i64 << 3 if nanos < 0
         val = nanos.to_i64
         while val % 10_i64 == 0_i64 && zeros < 7
           val //= 10_i64
@@ -1600,9 +1628,9 @@ module Arrow
       def decode_nanos(encoded : Int64) : Int32
         zeros = (encoded & 0x07_i64).to_i32
         val = encoded >> 3
-        if zeros != 0
-          val *= POW10[zeros + 1]
-        end
+        val = val &* POW10[zeros + 1] if zeros != 0
+        # arrow-orc 1.0.0 stored up to 1_999_999_999 for values before 1970.
+        raise FormatError.new("Invalid ORC timestamp nanoseconds: #{val}") if val.abs >= 2_000_000_000_i64
         val.to_i32
       end
 
@@ -1618,6 +1646,67 @@ module Arrow
       # back into signed Unix epoch nanoseconds.
       def combine_to_unix_nanos(orc_secs : Int64, nanos : Int32) : Int64
         (orc_secs + ORC_EPOCH_SECONDS) * 1_000_000_000_i64 + nanos.to_i64
+      end
+
+      # Splits `raw` (in `unit` since the Unix epoch) into the `{seconds, nanos}`
+      # pair stored by ORC: seconds relative to `ORC_EPOCH_SECONDS` and
+      # nanoseconds ready for `encode_nanos`.
+      #
+      # ORC readers subtract one second from pre-1970 values whose nanoseconds
+      # exceed 999_999, so such values are stored one second higher. That is
+      # ambiguous within the last second before 1970, where (like Arrow C++)
+      # the nanoseconds are stored negative instead.
+      def split_timestamp(raw : Int64, unit : Arrow::TimeUnit) : {Int64, Int32}
+        per_sec = units_per_second(unit)
+        secs = raw // per_sec
+        nanos = ((raw % per_sec) * (1_000_000_000_i64 // per_sec)).to_i32
+        if secs < 0 && nanos > 999_999
+          secs += 1
+          nanos -= 1_000_000_000 if secs == 0
+        end
+        {secs - ORC_EPOCH_SECONDS, nanos}
+      end
+
+      # Combines stored ORC `seconds` (relative to `epoch`) and decoded `nanos`
+      # into a timestamp in `unit`, truncating towards negative infinity.
+      #
+      # `floor_seconds` selects the pre-1970 convention of files written by
+      # arrow-orc 1.0.0, and `location` is the writer timezone whose wall clock
+      # the value denotes (`nil` for UTC).
+      #
+      # Writers truncate the seconds of values before 1970 if there are more than
+      # `borrow_above` nanoseconds: those of ORC from a millisecond on, and Trino from a
+      # microsecond on, if they have no timezone.
+      def join_timestamp(
+        seconds : Int64,
+        nanos : Int32,
+        unit : Arrow::TimeUnit,
+        epoch : Int64 = ORC_EPOCH_SECONDS,
+        floor_seconds : Bool = false,
+        location : Time::Location? = nil,
+        borrow_above : Int32 = 999_999,
+      ) : Int64
+        secs = seconds + epoch
+        secs -= 1 if !floor_seconds && secs < 0 && nanos > borrow_above
+        secs += location.lookup(secs).offset if location
+        per_sec = units_per_second(unit)
+        sub = nanos.to_i64 // (1_000_000_000_i64 // per_sec)
+        # Borrow a second so the multiplication cannot overflow for in-range negative values.
+        if secs < 0 && sub > 0
+          (secs + 1) * per_sec + (sub - per_sec)
+        else
+          secs * per_sec + sub
+        end
+      end
+
+      @[AlwaysInline]
+      private def units_per_second(unit : Arrow::TimeUnit) : Int64
+        case unit
+        when .second?      then 1_i64
+        when .millisecond? then 1_000_i64
+        when .microsecond? then 1_000_000_i64
+        else                    1_000_000_000_i64
+        end
       end
     end
   end
