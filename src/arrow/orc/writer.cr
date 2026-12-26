@@ -25,6 +25,10 @@ module Arrow
     # ```
     struct WriterOptions
       # Compression codec applied to stripe streams, footers, and metadata.
+      # Defaults to `CompressionKind::Zlib` for compactness (~500 ns/row). For
+      # write-heavy workloads, `CompressionKind::Snappy`, `CompressionKind::Lz4`,
+      # `CompressionKind::Zstd`, or `CompressionKind::None` (2–28 ns/row) are
+      # substantially faster.
       getter compression : CompressionKind
 
       # Uncompressed byte size of each compression chunk.
